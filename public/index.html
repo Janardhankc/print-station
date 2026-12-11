@@ -164,6 +164,10 @@
                 <div id="selectedDateSub" class="muted-meta tabular">0 print requests</div>
               </div>
               <div class="queue-controls">
+                <div class="queue-action-buttons">
+                  <button type="button" id="openUploadBtn" class="btn-primary-sm">+ Upload File (Walk-In)</button>
+                  <button type="button" id="openWhatsappBtn" class="btn-whatsapp-sm">📱 WhatsApp Sync</button>
+                </div>
                 <div class="segmented" role="group" aria-label="Date scope">
                   <button type="button" id="scopeAllDatesBtn" class="filter-btn active" data-date-scope="all">All Dates</button>
                   <button type="button" id="scopeSelectedDateBtn" class="filter-btn" data-date-scope="date">Selected Date</button>
@@ -174,6 +178,19 @@
                   <button type="button" class="filter-btn" data-filter="printing">Printing</button>
                   <button type="button" class="filter-btn" data-filter="done">Printed</button>
                 </div>
+              </div>
+            </div>
+
+            <!-- WhatsApp & Walk-In Quick Paste / Drop Bar -->
+            <div id="whatsappQuickBar" class="whatsapp-quick-bar">
+              <div class="quick-bar-icon">📋</div>
+              <div class="quick-bar-info">
+                <div class="quick-bar-title">Quick WhatsApp Paste &amp; File Drop</div>
+                <div class="quick-bar-sub">Copy any image/file in WhatsApp Web and press <kbd>Ctrl+V</kbd> anywhere, or drag &amp; drop files here to print instantly.</div>
+              </div>
+              <div class="quick-bar-actions">
+                <button type="button" id="quickBarUploadBtn" class="btn-outline-sm">Choose File</button>
+                <button type="button" id="quickBarQrBtn" class="btn-outline-sm">Shop WhatsApp QR</button>
               </div>
             </div>
 
@@ -247,6 +264,7 @@
             <div id="previewSub" class="muted-meta"></div>
           </div>
           <div class="modal-actions">
+            <button type="button" id="previewEditBtn" class="btn-outline-sm">✏️ Edit Specs</button>
             <div class="modal-printer-override">
               <label for="previewPrinterSelect" class="muted-meta">Target Printer:</label>
               <select id="previewPrinterSelect" class="select-inline" aria-label="Target printer for this job"></select>
@@ -256,6 +274,263 @@
           </div>
         </div>
         <div id="previewBody" class="preview-body"></div>
+      </div>
+    </div>
+
+    <!-- Manual Upload / WhatsApp Walk-in Modal -->
+    <div id="uploadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-medium">
+        <div class="modal-head">
+          <div>
+            <div id="uploadModalTitle" class="modal-title">Manual Upload &amp; Print (Walk-In)</div>
+            <div id="uploadModalSub" class="muted-meta">Upload documents from pendrive, desktop, or pasted from WhatsApp</div>
+          </div>
+          <button type="button" id="closeUploadModalBtn" class="btn-icon" aria-label="Close modal">&times;</button>
+        </div>
+
+        <form id="uploadForm" class="upload-form">
+          <!-- File selection zone -->
+          <div id="fileDropZone" class="file-drop-area">
+            <input type="file" id="manualFileInput" class="hidden-file-input" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt" />
+            <div id="fileDropPrompt" class="file-drop-prompt">
+              <div class="drop-icon">📁</div>
+              <div class="drop-title">Drag &amp; drop file here, or <span class="drop-browse">browse files</span></div>
+              <div class="drop-hint">Supports PDF, PNG, JPG, JPEG, WebP, TXT (up to 50MB)</div>
+            </div>
+            <div id="fileSelectedDisplay" class="file-selected-display hidden">
+              <div class="file-preview-thumb" id="uploadThumb">📄</div>
+              <div class="file-info-col">
+                <div id="selectedFileName" class="selected-file-name">document.pdf</div>
+                <div id="selectedFileSize" class="muted-meta tabular">0 KB</div>
+              </div>
+              <button type="button" id="removeSelectedFileBtn" class="btn-text-danger" title="Remove file">&times; Remove</button>
+            </div>
+          </div>
+
+          <div class="specs-grid">
+            <label class="field">
+              <span>Customer Name</span>
+              <input type="text" id="uploadCustomerName" placeholder="e.g. Walk-in Customer" />
+            </label>
+
+            <label class="field">
+              <span>Customer Phone (Optional)</span>
+              <input type="tel" id="uploadCustomerPhone" placeholder="e.g. 9848012345" />
+            </label>
+
+            <label class="field">
+              <span>Source</span>
+              <select id="uploadSource" class="select-field">
+                <option value="walkin">Walk-in / Pendrive</option>
+                <option value="whatsapp">WhatsApp</option>
+                <option value="email">Email / Bluetooth</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Color Mode</span>
+              <select id="uploadColorMode" class="select-field">
+                <option value="bw">Black &amp; White (B&amp;W)</option>
+                <option value="color">Colour</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Copies</span>
+              <input type="number" id="uploadCopies" min="1" max="1000" value="1" />
+            </label>
+
+            <label class="field">
+              <span>Sides</span>
+              <select id="uploadSideMode" class="select-field">
+                <option value="single">Single Sided</option>
+                <option value="double">Back to Back (Double Sided)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Paper Size</span>
+              <select id="uploadPageSize" class="select-field">
+                <option value="A4">A4 (Standard)</option>
+                <option value="Legal">Legal (8.5 x 14 in)</option>
+                <option value="A3">A3 (Large)</option>
+                <option value="Passport">Passport Photos (4x6)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Target Printer</span>
+              <select id="uploadPrinter" class="select-field">
+                <option value="auto">Auto-detect based on Color Mode</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field" style="margin-top: 10px;">
+            <span>Notes / Instructions (Optional)</span>
+            <input type="text" id="uploadNotes" placeholder="e.g. Print only pages 1-3, spiral binding" />
+          </label>
+
+          <div id="uploadError" class="alert-error hidden"></div>
+
+          <div class="modal-foot">
+            <button type="button" id="cancelUploadBtn" class="btn-outline">Cancel</button>
+            <div class="foot-actions">
+              <button type="button" id="saveQueueBtn" class="btn-outline">Add to Queue</button>
+              <button type="submit" id="printImmediatelyBtn" class="btn-primary">⚡ Print Immediately</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Edit Specs Modal -->
+    <div id="editModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-medium">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title">Edit Print Options</div>
+            <div id="editModalSub" class="muted-meta">Adjust specifications before printing</div>
+          </div>
+          <button type="button" id="closeEditModalBtn" class="btn-icon" aria-label="Close modal">&times;</button>
+        </div>
+
+        <form id="editForm" class="upload-form">
+          <input type="hidden" id="editJobId" />
+
+          <div class="specs-grid">
+            <label class="field">
+              <span>Customer Name</span>
+              <input type="text" id="editCustomerName" />
+            </label>
+
+            <label class="field">
+              <span>Customer Phone</span>
+              <input type="tel" id="editCustomerPhone" />
+            </label>
+
+            <label class="field">
+              <span>Color Mode</span>
+              <select id="editColorMode" class="select-field">
+                <option value="bw">Black &amp; White (B&amp;W)</option>
+                <option value="color">Colour</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Copies</span>
+              <input type="number" id="editCopies" min="1" max="1000" value="1" />
+            </label>
+
+            <label class="field">
+              <span>Sides</span>
+              <select id="editSideMode" class="select-field">
+                <option value="single">Single Sided</option>
+                <option value="double">Back to Back (Double Sided)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Paper Size</span>
+              <select id="editPageSize" class="select-field">
+                <option value="A4">A4 (Standard)</option>
+                <option value="Legal">Legal (8.5 x 14 in)</option>
+                <option value="A3">A3 (Large)</option>
+                <option value="Passport">Passport Photos (4x6)</option>
+              </select>
+            </label>
+
+            <label class="field" style="grid-column: span 2;">
+              <span>Target Printer</span>
+              <select id="editPrinter" class="select-field">
+                <option value="auto">Auto-detect based on Color Mode</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field" style="margin-top: 10px;">
+            <span>Notes / Instructions</span>
+            <input type="text" id="editNotes" placeholder="Special printing instructions" />
+          </label>
+
+          <div id="editError" class="alert-error hidden"></div>
+
+          <div class="modal-foot">
+            <button type="button" id="cancelEditBtn" class="btn-outline">Cancel</button>
+            <div class="foot-actions">
+              <button type="submit" id="saveEditBtn" class="btn-outline">Save Options</button>
+              <button type="button" id="saveAndPrintBtn" class="btn-primary">Save &amp; Print Now</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- WhatsApp QR & Sync Modal -->
+    <div id="whatsappModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-medium">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title">📱 WhatsApp Document Sync</div>
+            <div class="muted-meta">Receive customer documents on WhatsApp and print in seconds</div>
+          </div>
+          <button type="button" id="closeWaModalBtn" class="btn-icon" aria-label="Close modal">&times;</button>
+        </div>
+
+        <div class="wa-modal-body">
+          <div class="wa-qr-section">
+            <div class="wa-qr-card">
+              <img id="waQrImage" class="wa-qr-img" alt="Store WhatsApp QR Code" />
+              <div class="wa-qr-label">Scan to message shop WhatsApp</div>
+              <div id="waQrPhoneText" class="wa-phone-number tabular">+91 8074262945</div>
+            </div>
+
+            <div class="wa-phone-config">
+              <label class="field">
+                <span>Shop WhatsApp Phone Number</span>
+                <div class="input-with-btn">
+                  <input type="tel" id="waPhoneInput" placeholder="e.g. 9848012345" />
+                  <button type="button" id="saveWaPhoneBtn" class="btn-outline-sm">Update QR</button>
+                </div>
+              </label>
+
+              <div class="wa-web-action">
+                <a id="openWaWebLink" href="https://web.whatsapp.com" target="_blank" rel="noopener" class="btn-whatsapp">
+                  🌐 Open WhatsApp Web on this PC
+                </a>
+                <span class="muted-meta" style="font-size: 12px; display: block; margin-top: 6px;">
+                  Keep WhatsApp Web open in a tab to receive incoming documents.
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="wa-steps-card">
+            <h4 class="wa-steps-title">⚡ How WhatsApp Printing Works:</h4>
+            <div class="wa-step-item">
+              <div class="step-num">1</div>
+              <div class="step-text">
+                <strong>Customer sends file:</strong> Customer scans your QR code or sends PDF/photos to your shop WhatsApp.
+              </div>
+            </div>
+            <div class="wa-step-item">
+              <div class="step-num">2</div>
+              <div class="step-text">
+                <strong>Copy or Drag from WhatsApp Web:</strong> In WhatsApp Web, right-click the image and click <em>Copy image</em>, or drag the downloaded file into this window.
+              </div>
+            </div>
+            <div class="wa-step-item">
+              <div class="step-num">3</div>
+              <div class="step-text">
+                <strong>Instant Paste (Ctrl+V):</strong> Press <kbd>Ctrl+V</kbd> anywhere on this station &mdash; the print dialog opens with the file ready. Set copies/color and hit Print!
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" id="doneWaModalBtn" class="btn-primary">Got It</button>
+        </div>
       </div>
     </div>
 

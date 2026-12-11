@@ -11,6 +11,8 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const SPOOL_DIR = path.resolve(os.tmpdir(), 'chittidukan-print-spool');
+const UPLOADS_DIR = path.resolve(SPOOL_DIR, 'uploads');
+const LOCAL_JOBS_FILE = path.resolve(SPOOL_DIR, 'local-jobs.json');
 
 const PORT = Number(process.env.PORT || 4321);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -32,6 +34,7 @@ const state = {
   user: null,
   shops: [],
   selectedShopId: null,
+  whatsappNumber: '',
   mode: 'manual', // 'automate' | 'manual'
   autoScope: 'paid_only', // 'paid_only' | 'all_pending'
   selectedPrinter: 'virtual',
@@ -39,11 +42,36 @@ const state = {
   selectedPrinterColor: 'virtual',
   printers: [],
   jobs: [],
+  localJobs: [],
   activePipeline: null,
   recentActivity: [],
   lastPollAt: null,
   lastError: null,
 };
+
+async function initLocalStore() {
+  try {
+    await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+    if (fs.existsSync(LOCAL_JOBS_FILE)) {
+      const raw = await fsp.readFile(LOCAL_JOBS_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        state.localJobs = parsed;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not initialize local store:', err.message);
+  }
+}
+
+async function persistLocalJobs() {
+  try {
+    await fsp.mkdir(SPOOL_DIR, { recursive: true });
+    await fsp.writeFile(LOCAL_JOBS_FILE, JSON.stringify(state.localJobs, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('Could not persist local jobs:', err.message);
+  }
+}
 
 let pollTimer = null;
 let autoProcessing = false;
@@ -414,8 +442,8 @@ function readJsonBody(req) {
     let total = 0;
     req.on('data', (chunk) => {
       total += chunk.length;
-      if (total > 1024 * 1024) {
-        reject(new Error('Request body too large'));
+      if (total > 50 * 1024 * 1024) {
+        reject(new Error('Request payload too large (max 50MB)'));
         req.destroy();
         return;
       }
@@ -976,7 +1004,7 @@ async function fetchCombinedRecords(shopId) {
   const enrichedRawOrders = rawOrders.length > 0 ? await enrichOrdersWithDetails(rawOrders, shopId) : [];
   const orders = enrichedRawOrders.map(normalizeOrder);
 
-  const combined = [...printJobs, ...orders];
+  const combined = [...state.localJobs, ...printJobs, ...orders];
   let errorMsg = null;
   if (combined.length === 0 && !jobsRes?.ok && !ordersRes?.ok && !dashRes?.ok) {
     errorMsg = ordersError || jobsError || 'Unable to load shop records';
@@ -1060,24 +1088,170 @@ function startPollingLoop() {
 
 async function handleApiRequest(req, res, pathname) {
   if (req.method === 'GET' && pathname === '/api/state') {
+    const allJobs = state.connected && state.selectedShopId
+      ? state.jobs
+      : state.localJobs;
+
     sendJson(res, 200, {
       connected: state.connected,
       serverUrl: state.serverUrl,
       user: state.user,
       shops: state.shops,
       selectedShopId: state.selectedShopId,
+      whatsappNumber: state.whatsappNumber,
       mode: state.mode,
       autoScope: state.autoScope,
       selectedPrinter: state.selectedPrinter,
       selectedPrinterBw: state.selectedPrinterBw,
       selectedPrinterColor: state.selectedPrinterColor,
       printers: state.printers,
-      jobs: attachPrinterRouting(state.jobs),
+      jobs: attachPrinterRouting(allJobs),
       activePipeline: state.activePipeline,
       recentActivity: state.recentActivity,
       lastPollAt: state.lastPollAt,
       lastError: state.lastError,
     });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/whatsapp/webhook') {
+    const parsed = new URL(req.url, `http://${HOST}:${PORT}`);
+    const challenge = parsed.searchParams.get('hub.challenge') || 'ok';
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(challenge);
+    return;
+  }
+
+  if (req.method === 'POST' && (pathname === '/api/upload' || pathname === '/api/whatsapp/incoming')) {
+    const body = await readJsonBody(req);
+    const isWa = pathname === '/api/whatsapp/incoming' || body.source === 'whatsapp';
+    const source = isWa ? 'whatsapp' : 'manual';
+    const rawFileName = body.fileName || (isWa ? 'WhatsApp_Document.pdf' : 'Walkin_Document.pdf');
+    const mimeType = body.mimeType || (rawFileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
+
+    let fileBuffer;
+    if (body.fileBase64) {
+      const cleanBase64 = body.fileBase64.includes(';base64,')
+        ? body.fileBase64.split(';base64,')[1]
+        : body.fileBase64;
+      fileBuffer = Buffer.from(cleanBase64, 'base64');
+    } else if (body.fileData) {
+      const cleanBase64 = String(body.fileData).includes(';base64,')
+        ? String(body.fileData).split(';base64,')[1]
+        : String(body.fileData);
+      fileBuffer = Buffer.from(cleanBase64, 'base64');
+    } else {
+      sendJson(res, 400, { error: 'No file data received' });
+      return;
+    }
+
+    await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+    const safeName = `${source}-${Date.now()}-${sanitizeFileName(rawFileName)}`;
+    const targetFilePath = path.resolve(UPLOADS_DIR, safeName);
+    await fsp.writeFile(targetFilePath, fileBuffer);
+
+    let caption = String(body.caption || body.notes || '').trim();
+    let copies = Math.max(1, Number(body.copies) || 1);
+    if (isWa && caption) {
+      const copyMatch = caption.match(/(\d+)\s*(?:copies|copy|print|prints)/i);
+      if (copyMatch) copies = Math.max(1, Number(copyMatch[1]) || 1);
+    }
+
+    let colorMode = String(body.color_mode || '').toLowerCase();
+    if (!colorMode) {
+      colorMode = /colo[u]?r/i.test(caption) || /colo[u]?r/i.test(rawFileName) ? 'color' : 'bw';
+    }
+
+    const sideMode = body.side_mode === 'double' ? 'double' : 'single';
+    const pageSize = body.page_size || 'A4';
+    const customerName = String(body.customer_name || body.senderName || (isWa ? 'WhatsApp Customer' : 'Walk-in Customer')).trim();
+    const customerPhone = String(body.customer_phone || body.from || body.phone || '').trim();
+    const paymentAmount = Number(body.payment_amount || body.amount) || 0;
+
+    const newJob = {
+      record_type: 'local',
+      source,
+      job_id: `${source}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      job_number: isWa ? `WA-${String(Date.now()).slice(-4)}` : `WALK-${String(Date.now()).slice(-4)}`,
+      file_name: rawFileName,
+      file_size: fileBuffer.length,
+      file_path: targetFilePath,
+      mime_type: mimeType,
+      copies,
+      color_mode: colorMode,
+      side_mode: sideMode,
+      page_size: pageSize,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+      customer_name: customerName,
+      customer_phone: customerPhone,
+      payment_amount: paymentAmount,
+      payment_status: paymentAmount > 0 ? 'paid' : 'unpaid',
+      payment_method: 'cash',
+      notes: caption,
+    };
+
+    state.localJobs.unshift(newJob);
+    await persistLocalJobs();
+    pushActivity('info', newJob.job_number, `${isWa ? '📱 WhatsApp' : 'Walk-in'} document received: ${newJob.file_name} (${copies} copies, ${colorMode.toUpperCase()})`);
+
+    const shouldPrint = Boolean(body.printNow || (isWa && state.mode === 'automate'));
+    if (shouldPrint) {
+      try {
+        const spoolResult = await spoolFileToPrinter(targetFilePath, newJob, body.target_printer_id);
+        newJob.status = 'ready';
+        await persistLocalJobs();
+        pushActivity('success', newJob.job_number, `${newJob.file_name} — ${spoolResult.detail}`);
+      } catch (printErr) {
+        pushActivity('error', newJob.job_number, printErr instanceof Error ? printErr.message : 'Print failed');
+      }
+    }
+
+    await refreshJobsOnly();
+    sendJson(res, 200, { ok: true, job: newJob, printed: shouldPrint });
+    return;
+  }
+
+  if (req.method === 'PATCH' && pathname.match(/^\/api\/jobs\/([^/]+)\/edit$/)) {
+    const jobId = decodeURIComponent(pathname.match(/^\/api\/jobs\/([^/]+)\/edit$/)[1]);
+    const body = await readJsonBody(req);
+    const targetJob = state.jobs.find((j) => String(j.job_id) === String(jobId))
+      || state.localJobs.find((j) => String(j.job_id) === String(jobId));
+
+    if (!targetJob) {
+      sendJson(res, 404, { error: 'Record not found' });
+      return;
+    }
+
+    if (body.copies !== undefined) targetJob.copies = Math.max(1, Number(body.copies) || 1);
+    if (body.color_mode !== undefined) targetJob.color_mode = body.color_mode === 'color' ? 'color' : 'bw';
+    if (body.side_mode !== undefined) targetJob.side_mode = body.side_mode === 'double' ? 'double' : 'single';
+    if (body.page_size !== undefined) targetJob.page_size = String(body.page_size);
+    if (body.customer_name !== undefined) targetJob.customer_name = String(body.customer_name).trim();
+    if (body.customer_phone !== undefined) targetJob.customer_phone = String(body.customer_phone).trim();
+    if (body.notes !== undefined) targetJob.notes = String(body.notes).trim();
+    if (body.payment_amount !== undefined) targetJob.payment_amount = Number(body.payment_amount) || 0;
+    if (body.target_printer_id !== undefined) targetJob.target_printer_id = String(body.target_printer_id).trim();
+
+    const localIdx = state.localJobs.findIndex((j) => String(j.job_id) === String(jobId));
+    if (localIdx >= 0) {
+      Object.assign(state.localJobs[localIdx], {
+        copies: targetJob.copies,
+        color_mode: targetJob.color_mode,
+        side_mode: targetJob.side_mode,
+        page_size: targetJob.page_size,
+        customer_name: targetJob.customer_name,
+        customer_phone: targetJob.customer_phone,
+        notes: targetJob.notes,
+        payment_amount: targetJob.payment_amount,
+        target_printer_id: targetJob.target_printer_id,
+      });
+      await persistLocalJobs();
+    }
+
+    pushActivity('info', targetJob.job_number, `Updated specs: ${targetJob.copies} copy/copies · ${targetJob.color_mode.toUpperCase()} · ${targetJob.side_mode}`);
+    await refreshJobsOnly();
+    sendJson(res, 200, { ok: true, job: targetJob });
     return;
   }
 
@@ -1173,6 +1347,7 @@ async function handleApiRequest(req, res, pathname) {
     state.user = loginData.user;
     state.shops = shops;
     state.selectedShopId = xeroxShop.shop_id;
+    state.whatsappNumber = xeroxShop.whatsapp_number || xeroxShop.phone || '';
     state.mode = xeroxShop.auto_print_enabled ? 'automate' : 'manual';
     state.jobs = [];
     state.lastError = null;
@@ -1246,6 +1421,10 @@ async function handleApiRequest(req, res, pathname) {
         pushActivity('info', 'PRINTER', `Colour Printer assigned: ${p}`);
       }
     }
+    if (body.whatsappNumber !== undefined) {
+      state.whatsappNumber = String(body.whatsappNumber).trim();
+      pushActivity('info', 'WHATSAPP', `Shop WhatsApp number set to: ${state.whatsappNumber}`);
+    }
     if (body.autoScope === 'paid_only' || body.autoScope === 'all_pending') {
       state.autoScope = body.autoScope;
     }
@@ -1279,15 +1458,33 @@ async function handleApiRequest(req, res, pathname) {
 
   const jobActionMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/(approve-print|status|preview)$/);
   if (jobActionMatch) {
-    if (!state.connected || !state.selectedShopId) {
+    const jobId = decodeURIComponent(jobActionMatch[1]);
+    const action = jobActionMatch[2];
+    const targetRecord =
+      state.jobs.find((j) => String(j.job_id) === String(jobId)) ||
+      state.localJobs.find((j) => String(j.job_id) === String(jobId));
+
+    if (!targetRecord && (!state.connected || !state.selectedShopId)) {
       sendJson(res, 401, { error: 'Not connected to a ChittiDukan store' });
       return;
     }
-    const jobId = decodeURIComponent(jobActionMatch[1]);
-    const action = jobActionMatch[2];
-    const targetRecord = state.jobs.find((j) => String(j.job_id) === String(jobId));
 
-    if (req.method === 'GET' && action === 'preview') {
+    if ((req.method === 'GET' || req.method === 'HEAD') && action === 'preview') {
+      if (targetRecord?.record_type === 'local') {
+        if (!targetRecord.file_path || !fs.existsSync(targetRecord.file_path)) {
+          sendJson(res, 404, { error: 'Uploaded file no longer exists on disk' });
+          return;
+        }
+        const buf = await fsp.readFile(targetRecord.file_path);
+        res.writeHead(200, {
+          'Content-Type': targetRecord.mime_type || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        });
+        res.end(buf);
+        return;
+      }
+
       if (targetRecord?.record_type === 'order') {
         const fileData = await fetchOrderCustomerFile(targetRecord, state.selectedShopId);
         if (!fileData) {
@@ -1327,6 +1524,18 @@ async function handleApiRequest(req, res, pathname) {
         sendJson(res, 404, { error: 'Record not found' });
         return;
       }
+      if (targetRecord.record_type === 'local') {
+        const result = await spoolFileToPrinter(targetRecord.file_path, targetRecord, overridePrinterId);
+        targetRecord.status = 'ready';
+        const localIdx = state.localJobs.findIndex((j) => String(j.job_id) === String(targetRecord.job_id));
+        if (localIdx >= 0) {
+          state.localJobs[localIdx].status = 'ready';
+          await persistLocalJobs();
+        }
+        pushActivity('success', targetRecord.job_number, `${targetRecord.file_name} — ${result.detail}`);
+        sendJson(res, 200, result);
+        return;
+      }
       if (targetRecord.record_type === 'order') {
         const result = await printOrderCustomerFile(targetRecord, overridePrinterId);
         await refreshJobsOnly();
@@ -1343,6 +1552,16 @@ async function handleApiRequest(req, res, pathname) {
     if (req.method === 'PATCH' && action === 'status') {
       const body = await readJsonBody(req);
       const nextStatus = String(body.status || '');
+      if (targetRecord?.record_type === 'local') {
+        targetRecord.status = nextStatus;
+        const localIdx = state.localJobs.findIndex((j) => String(j.job_id) === String(targetRecord.job_id));
+        if (localIdx >= 0) {
+          state.localJobs[localIdx].status = nextStatus;
+          await persistLocalJobs();
+        }
+        sendJson(res, 200, { ok: true, status: nextStatus });
+        return;
+      }
       let patchRes;
       if (targetRecord?.record_type === 'order') {
         const oid = targetRecord.order_id;
@@ -1434,6 +1653,7 @@ export function createPrintStationServer() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   (async () => {
+    await initLocalStore();
     await detectPrinters();
     const server = createPrintStationServer();
     server.listen(PORT, HOST, () => {

@@ -484,6 +484,12 @@ function renderQueue(jobs) {
     previewBtn.addEventListener('click', () => openPreview(job));
     actions.appendChild(previewBtn);
 
+    const editBtn = el('button', 'btn-edit-sm', '✏️ Edit');
+    editBtn.type = 'button';
+    editBtn.title = 'Edit print options (copies, color, paper size, printer)';
+    editBtn.addEventListener('click', () => openEditModal(job));
+    actions.appendChild(editBtn);
+
     if (isOrder || isPendingStatus(job.status)) {
       const printBtn = el('button', 'btn-primary-sm', 'Approve & Print');
       printBtn.type = 'button';
@@ -696,6 +702,11 @@ async function openPreview(job) {
   const approveBtn = document.getElementById('previewApproveBtn');
   approveBtn.textContent = 'Approve & Print';
   approveBtn.classList.toggle('hidden', !isOrder && !isPendingStatus(job.status));
+
+  const previewEditBtn = document.getElementById('previewEditBtn');
+  if (previewEditBtn) {
+    previewEditBtn.onclick = () => openEditModal(job);
+  }
 
   const body = document.getElementById('previewBody');
   body.innerHTML = '';
@@ -973,6 +984,499 @@ document.getElementById('previewApproveBtn').addEventListener('click', async () 
     errEl.classList.remove('hidden');
     revokePreviewUrl();
     document.getElementById('previewModal').classList.add('hidden');
+  }
+});
+
+// --- Helpers for Printers, File Upload, Editing & WhatsApp Sync ---
+
+function populatePrinterOptions(selectEl, selectedValue = 'auto') {
+  if (!selectEl) return;
+  selectEl.innerHTML = '';
+  const autoOpt = el('option', '', '⚡ Auto-route based on Color Mode');
+  autoOpt.value = 'auto';
+  selectEl.appendChild(autoOpt);
+
+  const printers = ui.lastState?.printers || [];
+  for (const p of printers) {
+    const isBw = p.id === ui.lastState?.selectedPrinterBw;
+    const isColor = p.id === ui.lastState?.selectedPrinterColor;
+    const suffix = isBw && isColor ? ' (B&W + Colour)' : isBw ? ' (B&W Default)' : isColor ? ' (Colour Default)' : '';
+    const opt = el('option', '', `${p.name}${suffix}`);
+    opt.value = p.id;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = selectedValue || 'auto';
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = (err) => reject(err);
+    reader.readAsDataURL(file);
+  });
+}
+
+// --- Upload Modal State & Logic ---
+let selectedUploadFile = null;
+
+function setUploadSelectedFile(file) {
+  selectedUploadFile = file;
+  const prompt = document.getElementById('fileDropPrompt');
+  const display = document.getElementById('fileSelectedDisplay');
+  const nameEl = document.getElementById('selectedFileName');
+  const sizeEl = document.getElementById('selectedFileSize');
+  const thumbEl = document.getElementById('uploadThumb');
+
+  if (!file) {
+    prompt?.classList.remove('hidden');
+    display?.classList.add('hidden');
+    if (thumbEl) thumbEl.innerHTML = '📄';
+    return;
+  }
+
+  prompt?.classList.add('hidden');
+  display?.classList.remove('hidden');
+  if (nameEl) nameEl.textContent = file.name;
+  if (sizeEl) sizeEl.textContent = formatBytes(file.size);
+
+  if (thumbEl) {
+    if (file.type?.startsWith('image/') && file.dataUrl) {
+      thumbEl.innerHTML = '';
+      const img = document.createElement('img');
+      img.src = file.dataUrl;
+      img.alt = file.name;
+      thumbEl.appendChild(img);
+    } else if (file.name?.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf') {
+      thumbEl.innerHTML = '📕';
+    } else {
+      thumbEl.innerHTML = '📄';
+    }
+  }
+}
+
+function openUploadModal(initialFile = null, initialSource = 'walkin') {
+  const modal = document.getElementById('uploadModal');
+  const errorEl = document.getElementById('uploadError');
+  errorEl?.classList.add('hidden');
+  if (errorEl) errorEl.textContent = '';
+
+  populatePrinterOptions(document.getElementById('uploadPrinter'), 'auto');
+
+  if (initialFile) {
+    setUploadSelectedFile(initialFile);
+  } else {
+    setUploadSelectedFile(null);
+  }
+
+  const sourceSelect = document.getElementById('uploadSource');
+  if (sourceSelect) sourceSelect.value = initialSource || 'walkin';
+
+  const nameInput = document.getElementById('uploadCustomerName');
+  if (nameInput) {
+    nameInput.value = initialSource === 'whatsapp' ? 'WhatsApp Customer' : 'Walk-in Customer';
+  }
+
+  const copiesInput = document.getElementById('uploadCopies');
+  if (copiesInput) copiesInput.value = '1';
+
+  const colorSelect = document.getElementById('uploadColorMode');
+  if (colorSelect) {
+    colorSelect.value = initialFile?.type?.startsWith('image/') ? 'color' : 'bw';
+  }
+
+  const sideSelect = document.getElementById('uploadSideMode');
+  if (sideSelect) sideSelect.value = 'single';
+
+  const pageSelect = document.getElementById('uploadPageSize');
+  if (pageSelect) pageSelect.value = 'A4';
+
+  const notesInput = document.getElementById('uploadNotes');
+  if (notesInput) notesInput.value = '';
+
+  const titleEl = document.getElementById('uploadModalTitle');
+  const subEl = document.getElementById('uploadModalSub');
+  if (initialSource === 'whatsapp') {
+    if (titleEl) titleEl.textContent = '📱 WhatsApp Image / Document Print';
+    if (subEl) subEl.textContent = 'Pasted directly from WhatsApp Web — review options and print';
+  } else {
+    if (titleEl) titleEl.textContent = 'Manual Upload & Print (Walk-In)';
+    if (subEl) subEl.textContent = 'Upload documents from pendrive, desktop, or mobile file transfer';
+  }
+
+  modal?.classList.remove('hidden');
+}
+
+function closeUploadModal() {
+  document.getElementById('uploadModal')?.classList.add('hidden');
+  setUploadSelectedFile(null);
+  const fileInput = document.getElementById('manualFileInput');
+  if (fileInput) fileInput.value = '';
+}
+
+async function handleUploadedBlob(file, source = 'walkin') {
+  if (!file) return;
+  const dataUrl = await readFileAsDataUrl(file);
+  const fileName = file.name || (file.type?.startsWith('image/') ? `WhatsApp_Image_${Date.now()}.png` : `Document_${Date.now()}.pdf`);
+  openUploadModal(
+    {
+      name: fileName,
+      size: file.size || dataUrl.length,
+      type: file.type || 'image/png',
+      dataUrl,
+    },
+    source,
+  );
+}
+
+async function submitUpload(printNow = false) {
+  const errorEl = document.getElementById('uploadError');
+  errorEl?.classList.add('hidden');
+
+  if (!selectedUploadFile || !selectedUploadFile.dataUrl) {
+    if (errorEl) {
+      errorEl.textContent = 'Please choose or drop a file first.';
+      errorEl.classList.remove('hidden');
+    }
+    return;
+  }
+
+  const printBtn = document.getElementById('printImmediatelyBtn');
+  const queueBtn = document.getElementById('saveQueueBtn');
+  if (printBtn) printBtn.disabled = true;
+  if (queueBtn) queueBtn.disabled = true;
+
+  try {
+    const payload = {
+      fileData: selectedUploadFile.dataUrl,
+      fileName: selectedUploadFile.name,
+      fileSize: selectedUploadFile.size,
+      mimeType: selectedUploadFile.type,
+      copies: parseInt(document.getElementById('uploadCopies')?.value, 10) || 1,
+      color_mode: document.getElementById('uploadColorMode')?.value || 'bw',
+      side_mode: document.getElementById('uploadSideMode')?.value || 'single',
+      page_size: document.getElementById('uploadPageSize')?.value || 'A4',
+      customer_name: document.getElementById('uploadCustomerName')?.value.trim() || 'Walk-in Customer',
+      customer_phone: document.getElementById('uploadCustomerPhone')?.value.trim() || '',
+      notes: document.getElementById('uploadNotes')?.value.trim() || '',
+      source: document.getElementById('uploadSource')?.value || 'walkin',
+      target_printer_id: document.getElementById('uploadPrinter')?.value === 'auto' ? '' : document.getElementById('uploadPrinter')?.value,
+      printNow: !!printNow,
+    };
+
+    await apiJson('/api/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+
+    closeUploadModal();
+    await refreshState();
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err instanceof Error ? err.message : 'Upload failed';
+      errorEl.classList.remove('hidden');
+    }
+  } finally {
+    if (printBtn) printBtn.disabled = false;
+    if (queueBtn) queueBtn.disabled = false;
+  }
+}
+
+// --- Edit Modal State & Logic ---
+let activeEditJob = null;
+
+function openEditModal(job) {
+  activeEditJob = job;
+  const modal = document.getElementById('editModal');
+  const errorEl = document.getElementById('editError');
+  errorEl?.classList.add('hidden');
+
+  const jobIdInput = document.getElementById('editJobId');
+  if (jobIdInput) jobIdInput.value = job.job_id;
+
+  const nameInput = document.getElementById('editCustomerName');
+  if (nameInput) nameInput.value = job.customer_name || '';
+
+  const phoneInput = document.getElementById('editCustomerPhone');
+  if (phoneInput) phoneInput.value = job.customer_phone || '';
+
+  const colorSelect = document.getElementById('editColorMode');
+  if (colorSelect) colorSelect.value = String(job.color_mode || 'bw').toLowerCase() === 'color' ? 'color' : 'bw';
+
+  const copiesInput = document.getElementById('editCopies');
+  if (copiesInput) copiesInput.value = job.copies || 1;
+
+  const sideSelect = document.getElementById('editSideMode');
+  if (sideSelect) sideSelect.value = job.side_mode || 'single';
+
+  const pageSelect = document.getElementById('editPageSize');
+  if (pageSelect) pageSelect.value = job.page_size || 'A4';
+
+  const notesInput = document.getElementById('editNotes');
+  if (notesInput) notesInput.value = job.notes || '';
+
+  populatePrinterOptions(document.getElementById('editPrinter'), job.target_printer_id || 'auto');
+
+  const sub = document.getElementById('editModalSub');
+  if (sub) sub.textContent = `${job.job_number} · ${job.file_name}`;
+
+  modal?.classList.remove('hidden');
+}
+
+function closeEditModal() {
+  document.getElementById('editModal')?.classList.add('hidden');
+  activeEditJob = null;
+}
+
+async function submitEdit(printNow = false) {
+  if (!activeEditJob) return;
+  const errorEl = document.getElementById('editError');
+  errorEl?.classList.add('hidden');
+
+  const saveBtn = document.getElementById('saveEditBtn');
+  const savePrintBtn = document.getElementById('saveAndPrintBtn');
+  if (saveBtn) saveBtn.disabled = true;
+  if (savePrintBtn) savePrintBtn.disabled = true;
+
+  try {
+    const payload = {
+      customer_name: document.getElementById('editCustomerName')?.value.trim() || '',
+      customer_phone: document.getElementById('editCustomerPhone')?.value.trim() || '',
+      color_mode: document.getElementById('editColorMode')?.value || 'bw',
+      copies: parseInt(document.getElementById('editCopies')?.value, 10) || 1,
+      side_mode: document.getElementById('editSideMode')?.value || 'single',
+      page_size: document.getElementById('editPageSize')?.value || 'A4',
+      target_printer_id: document.getElementById('editPrinter')?.value === 'auto' ? '' : document.getElementById('editPrinter')?.value,
+      notes: document.getElementById('editNotes')?.value.trim() || '',
+    };
+
+    await apiJson(`/api/jobs/${encodeURIComponent(activeEditJob.job_id)}/edit`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+
+    if (printNow) {
+      await apiJson(`/api/jobs/${encodeURIComponent(activeEditJob.job_id)}/approve-print`, {
+        method: 'POST',
+        body: JSON.stringify({ printerId: payload.target_printer_id }),
+      });
+    }
+
+    closeEditModal();
+    if (ui.previewJob && String(ui.previewJob.job_id) === String(activeEditJob.job_id)) {
+      document.getElementById('previewModal')?.classList.add('hidden');
+      revokePreviewUrl();
+    }
+    await refreshState();
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err instanceof Error ? err.message : 'Failed to save changes';
+      errorEl.classList.remove('hidden');
+    }
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+    if (savePrintBtn) savePrintBtn.disabled = false;
+  }
+}
+
+// --- WhatsApp Modal State & Logic ---
+function getShopWhatsAppNumber() {
+  const activeShop =
+    ui.lastState?.shops?.find((s) => String(s.shop_id) === String(ui.lastState?.selectedShopId)) ||
+    ui.lastState?.shops?.[0];
+  return ui.lastState?.whatsappNumber || activeShop?.phone || '8074262945';
+}
+
+function updateWhatsAppDisplay(rawPhone) {
+  const cleanPhone = String(rawPhone || '').replace(/\D/g, '');
+  const displayPhone = cleanPhone.length === 10 ? `+91 ${cleanPhone}` : cleanPhone;
+  const phoneText = document.getElementById('waQrPhoneText');
+  if (phoneText) phoneText.textContent = displayPhone || 'No number set';
+  const phoneInput = document.getElementById('waPhoneInput');
+  if (phoneInput) phoneInput.value = cleanPhone;
+
+  const targetWaNumber = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+  const waUrl = `https://wa.me/${targetWaNumber}?text=Hi%2C%20I%20want%20to%20print%20documents`;
+  const qrApiUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(waUrl)}`;
+  const qrImg = document.getElementById('waQrImage');
+  if (qrImg) qrImg.src = qrApiUrl;
+}
+
+function openWhatsappModal() {
+  const phone = getShopWhatsAppNumber();
+  updateWhatsAppDisplay(phone);
+  document.getElementById('whatsappModal')?.classList.remove('hidden');
+}
+
+function closeWhatsappModal() {
+  document.getElementById('whatsappModal')?.classList.add('hidden');
+}
+
+// Wire Upload & WhatsApp buttons
+document.getElementById('openUploadBtn')?.addEventListener('click', () => openUploadModal(null, 'walkin'));
+document.getElementById('quickBarUploadBtn')?.addEventListener('click', () => openUploadModal(null, 'walkin'));
+document.getElementById('closeUploadModalBtn')?.addEventListener('click', closeUploadModal);
+document.getElementById('cancelUploadBtn')?.addEventListener('click', closeUploadModal);
+document.getElementById('saveQueueBtn')?.addEventListener('click', () => submitUpload(false));
+document.getElementById('uploadForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  void submitUpload(true);
+});
+
+// Wire Edit modal buttons
+document.getElementById('closeEditModalBtn')?.addEventListener('click', closeEditModal);
+document.getElementById('cancelEditBtn')?.addEventListener('click', closeEditModal);
+document.getElementById('saveEditBtn')?.addEventListener('click', (e) => {
+  e.preventDefault();
+  void submitEdit(false);
+});
+document.getElementById('saveAndPrintBtn')?.addEventListener('click', (e) => {
+  e.preventDefault();
+  void submitEdit(true);
+});
+document.getElementById('editForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  void submitEdit(false);
+});
+
+// Wire WhatsApp modal buttons
+document.getElementById('openWhatsappBtn')?.addEventListener('click', openWhatsappModal);
+document.getElementById('quickBarQrBtn')?.addEventListener('click', openWhatsappModal);
+document.getElementById('closeWaModalBtn')?.addEventListener('click', closeWhatsappModal);
+document.getElementById('doneWaModalBtn')?.addEventListener('click', closeWhatsappModal);
+document.getElementById('saveWaPhoneBtn')?.addEventListener('click', async () => {
+  const val = document.getElementById('waPhoneInput')?.value.trim();
+  if (!val) return;
+  try {
+    await apiJson('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ whatsappNumber: val }),
+    });
+    updateWhatsAppDisplay(val);
+    await refreshState();
+  } catch (err) {
+    console.error('Failed to update WhatsApp number:', err);
+  }
+});
+
+// Wire File Drop Zone & Selection
+const dropZone = document.getElementById('fileDropZone');
+const fileInput = document.getElementById('manualFileInput');
+
+dropZone?.addEventListener('click', (e) => {
+  if (e.target.closest('#removeSelectedFileBtn')) return;
+  fileInput?.click();
+});
+
+fileInput?.addEventListener('change', async () => {
+  if (fileInput.files?.[0]) {
+    const file = fileInput.files[0];
+    const dataUrl = await readFileAsDataUrl(file);
+    setUploadSelectedFile({
+      name: file.name,
+      size: file.size,
+      type: file.type,
+      dataUrl,
+    });
+  }
+});
+
+document.getElementById('removeSelectedFileBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setUploadSelectedFile(null);
+  if (fileInput) fileInput.value = '';
+});
+
+['dragenter', 'dragover'].forEach((eventName) => {
+  dropZone?.addEventListener(eventName, (e) => {
+    e.preventDefault();
+    dropZone.classList.add('drag-over');
+  });
+});
+
+['dragleave', 'drop'].forEach((eventName) => {
+  dropZone?.addEventListener(eventName, (e) => {
+    e.preventDefault();
+    dropZone.classList.remove('drag-over');
+  });
+});
+
+dropZone?.addEventListener('drop', async (e) => {
+  const file = e.dataTransfer?.files?.[0];
+  if (file) {
+    const dataUrl = await readFileAsDataUrl(file);
+    setUploadSelectedFile({
+      name: file.name,
+      size: file.size,
+      type: file.type,
+      dataUrl,
+    });
+  }
+});
+
+// WhatsApp Quick Bar Drag-Drop
+const waQuickBar = document.getElementById('whatsappQuickBar');
+['dragenter', 'dragover'].forEach((eventName) => {
+  waQuickBar?.addEventListener(eventName, (e) => {
+    e.preventDefault();
+    waQuickBar.classList.add('drag-over');
+  });
+});
+['dragleave', 'drop'].forEach((eventName) => {
+  waQuickBar?.addEventListener(eventName, (e) => {
+    e.preventDefault();
+    waQuickBar.classList.remove('drag-over');
+  });
+});
+waQuickBar?.addEventListener('drop', async (e) => {
+  const file = e.dataTransfer?.files?.[0];
+  if (file) {
+    await handleUploadedBlob(file, 'whatsapp');
+  }
+});
+
+// Global Drag & Drop over Window
+window.addEventListener('dragover', (e) => {
+  e.preventDefault();
+});
+
+window.addEventListener('drop', async (e) => {
+  if (e.target.closest('#fileDropZone') || e.target.closest('#whatsappQuickBar')) {
+    return;
+  }
+  const file = e.dataTransfer?.files?.[0];
+  if (file && ui.lastState?.connected) {
+    e.preventDefault();
+    await handleUploadedBlob(file, 'walkin');
+  }
+});
+
+// Global Paste Event Listener (Ctrl+V from WhatsApp Web)
+window.addEventListener('paste', async (e) => {
+  const items = e.clipboardData?.items;
+  if (!items || items.length === 0) return;
+
+  for (const item of items) {
+    if (item.kind === 'file') {
+      const file = item.getAsFile();
+      if (file) {
+        e.preventDefault();
+        const dataUrl = await readFileAsDataUrl(file);
+        const fileName = file.name && file.name !== 'image.png'
+          ? file.name
+          : `WhatsApp_${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`;
+        openUploadModal(
+          {
+            name: fileName,
+            size: file.size || dataUrl.length,
+            type: file.type || 'image/png',
+            dataUrl,
+          },
+          'whatsapp',
+        );
+        return;
+      }
+    }
   }
 });
 

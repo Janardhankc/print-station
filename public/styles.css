@@ -797,6 +797,404 @@ h1, h2, h3 {
   gap: 6px;
 }
 
+/* Queue Action Buttons & WhatsApp Styles */
+.queue-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-whatsapp-sm {
+  border: 1px solid #16a34a;
+  background: #22c55e;
+  color: #fff;
+  font-weight: 700;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.05);
+  transition: background 0.15s;
+}
+
+.btn-whatsapp-sm:hover {
+  background: #16a34a;
+}
+
+.btn-whatsapp {
+  border: 1px solid #16a34a;
+  background: #22c55e;
+  color: #fff;
+  font-weight: 700;
+  border-radius: 10px;
+  padding: 10px 18px;
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-decoration: none;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  transition: background 0.15s;
+}
+
+.btn-whatsapp:hover {
+  background: #16a34a;
+}
+
+/* WhatsApp Quick Paste & Drag-Drop Bar */
+.whatsapp-quick-bar {
+  background: #f0fdf4;
+  border: 1.5px dashed #86efac;
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  transition: all 0.2s ease;
+}
+
+.whatsapp-quick-bar.drag-over {
+  background: #dcfce7;
+  border-color: #16a34a;
+  border-style: solid;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2);
+}
+
+.quick-bar-icon {
+  font-size: 22px;
+  flex-shrink: 0;
+}
+
+.quick-bar-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.quick-bar-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #166534;
+}
+
+.quick-bar-sub {
+  font-size: 11px;
+  color: #15803d;
+  margin-top: 2px;
+}
+
+.quick-bar-sub kbd {
+  background: #dcfce7;
+  border: 1px solid #bbf7d0;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #14532d;
+}
+
+.quick-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Modal sizing & form styles */
+.modal-medium {
+  max-width: 620px;
+  height: auto;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.upload-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.file-drop-area {
+  border: 2px dashed var(--border);
+  border-radius: 12px;
+  background: var(--surface-subtle);
+  padding: 18px 16px;
+  text-align: center;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.file-drop-area:hover, .file-drop-area.drag-over {
+  border-color: var(--accent);
+  background: #f0fdfa;
+}
+
+.file-drop-prompt {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.drop-icon {
+  font-size: 30px;
+}
+
+.drop-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.drop-browse {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.drop-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.file-selected-display {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  text-align: left;
+}
+
+.file-preview-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  background: #eef2f6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  flex-shrink: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.file-preview-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.file-info-col {
+  flex: 1;
+  min-width: 0;
+}
+
+.selected-file-name {
+  font-weight: 700;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+
+.btn-text-danger {
+  background: none;
+  border: none;
+  color: #dc2626;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+.btn-text-danger:hover {
+  background: #fee2e2;
+}
+
+.specs-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.select-field {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 13px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  outline: none;
+}
+
+.select-field:focus {
+  border-color: var(--accent);
+}
+
+.modal-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  margin-top: 8px;
+}
+
+.foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* WhatsApp QR & Steps */
+.wa-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.wa-qr-section {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  gap: 18px;
+  align-items: center;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.wa-qr-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+}
+
+.wa-qr-img {
+  width: 150px;
+  height: 150px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #fff;
+  padding: 6px;
+}
+
+.wa-qr-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.wa-phone-number {
+  font-size: 14px;
+  font-weight: 800;
+  color: #166534;
+}
+
+.wa-phone-config {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.input-with-btn {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.input-with-btn input {
+  flex: 1;
+}
+
+.wa-web-action {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wa-steps-card {
+  border: 1px solid #bbf7d0;
+  background: #f0fdf4;
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wa-steps-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #14532d;
+  margin: 0;
+}
+
+.wa-step-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 12px;
+  color: #166534;
+  line-height: 1.4;
+}
+
+.step-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #22c55e;
+  color: #fff;
+  font-weight: 800;
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.btn-edit-sm {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: all 0.15s;
+}
+
+.btn-edit-sm:hover {
+  background: var(--surface-subtle);
+  border-color: var(--accent);
+}
+
 @media (max-width: 900px) {
   .calendar-split {
     grid-template-columns: 1fr;
@@ -804,7 +1202,11 @@ h1, h2, h3 {
   .metrics-strip, .pipeline-steps {
     grid-template-columns: repeat(2, 1fr);
   }
-  .field-grid, .printer-assignment-grid {
+  .field-grid, .printer-assignment-grid, .specs-grid, .wa-qr-section {
     grid-template-columns: 1fr;
+  }
+  .whatsapp-quick-bar {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }

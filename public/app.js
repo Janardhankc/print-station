@@ -421,7 +421,11 @@ async function refreshState() {
 document.getElementById('connectForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const errBox = document.getElementById('connectError');
+  const connectBtn = document.getElementById('connectBtn');
   errBox.classList.add('hidden');
+  connectBtn.disabled = true;
+  const originalText = connectBtn.textContent;
+  connectBtn.textContent = 'Connecting to Station...';
   try {
     await apiJson('/api/connect', {
       method: 'POST',
@@ -433,8 +437,19 @@ document.getElementById('connectForm').addEventListener('submit', async (e) => {
     });
     await refreshState();
   } catch (err) {
-    errBox.textContent = err.message;
+    let msg = err.message || 'Connection failed';
+    if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('fetch failed')) {
+      msg = 'Unable to reach ChittiDukan server. Please verify the Server URL (e.g. https://chitti-dukan.ai.studio) and your internet connection.';
+    } else if (msg.includes('Invalid phone number') || msg.includes('401') || msg.includes('Store login failed')) {
+      msg = 'Incorrect phone number or password. Please check your login credentials on ChittiDukan and try again.';
+    } else if (msg.includes('No stores linked') || msg.includes('403')) {
+      msg = 'No Xerox shops or active stores are associated with this account.';
+    }
+    errBox.textContent = msg;
     errBox.classList.remove('hidden');
+  } finally {
+    connectBtn.disabled = false;
+    connectBtn.textContent = originalText;
   }
 });
 

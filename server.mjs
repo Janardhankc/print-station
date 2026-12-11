@@ -45,6 +45,7 @@ const state = {
 let pollTimer = null;
 let autoProcessing = false;
 const failedAutoJobIds = new Set();
+const cookieJar = new Map();
 
 function pushActivity(level, jobNumber, message) {
   state.recentActivity.unshift({
@@ -160,9 +161,13 @@ async function detectPrinters() {
 async function chittiFetch(apiPath, options = {}) {
   const url = `${state.serverUrl}${apiPath}`;
   const headers = { ...(options.headers || {}) };
-  if (state.sessionCookie) {
+
+  if (cookieJar.size > 0) {
+    headers.Cookie = Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+  } else if (state.sessionCookie) {
     headers.Cookie = state.sessionCookie;
   }
+
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
@@ -172,11 +177,24 @@ async function chittiFetch(apiPath, options = {}) {
     headers,
   });
 
-  const setCookie = res.headers.get('set-cookie');
-  if (setCookie) {
-    const firstPair = setCookie.split(';')[0];
-    if (firstPair) state.sessionCookie = firstPair;
+  const setCookies = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+
+  for (const cookieStr of setCookies) {
+    const firstPart = cookieStr.split(';')[0];
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx > 0) {
+      const name = firstPart.slice(0, eqIdx).trim();
+      const val = firstPart.slice(eqIdx + 1).trim();
+      cookieJar.set(name, val);
+    }
   }
+
+  if (cookieJar.size > 0) {
+    state.sessionCookie = Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+  }
+
   return res;
 }
 
@@ -321,7 +339,8 @@ async function syncFromChitti() {
 
     if (jobsRes.ok) {
       const data = await jobsRes.json();
-      state.jobs = Array.isArray(data.print_jobs) ? data.print_jobs : [];
+      const list = Array.isArray(data) ? data : (data.print_jobs || data.jobs || data.data || []);
+      state.jobs = Array.isArray(list) ? list : [];
       state.lastPollAt = new Date().toISOString();
       state.lastError = null;
     }
@@ -366,7 +385,8 @@ async function refreshJobsOnly() {
   const jobsRes = await chittiFetch(`/api/seller/shops/${state.selectedShopId}/print-jobs`);
   if (jobsRes.ok) {
     const data = await jobsRes.json();
-    state.jobs = Array.isArray(data.print_jobs) ? data.print_jobs : [];
+    const list = Array.isArray(data) ? data : (data.print_jobs || data.jobs || data.data || []);
+    state.jobs = Array.isArray(list) ? list : [];
   }
 }
 
@@ -454,6 +474,7 @@ async function handleApiRequest(req, res, pathname) {
   if (req.method === 'POST' && pathname === '/api/disconnect') {
     state.connected = false;
     state.sessionCookie = '';
+    cookieJar.clear();
     state.user = null;
     state.shops = [];
     state.selectedShopId = null;
@@ -476,8 +497,11 @@ async function handleApiRequest(req, res, pathname) {
       }
     }
     if (body.selectedPrinter !== undefined) {
-      const p = String(body.selectedPrinter);
-      if (state.printers.some((item) => item.id === p)) {
+      const p = String(body.selectedPrinter).trim();
+      if (p) {
+        if (!state.printers.some((item) => item.id === p)) {
+          state.printers.push({ id: p, name: p, isDefault: false, kind: 'custom' });
+        }
         state.selectedPrinter = p;
       }
     }

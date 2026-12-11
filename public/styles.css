@@ -567,11 +567,14 @@ h1, h2, h3 {
 .alert-error {
   border: 1px solid #fecaca;
   background: #fef2f2;
-  color: var(--red-text);
+  color: #991b1b;
   border-radius: 10px;
-  padding: 10px 12px;
-  font-size: 12px;
-  font-weight: 600;
+  padding: 12px 16px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  margin-top: 4px;
+  margin-bottom: 4px;
 }
 
 .modal-backdrop {

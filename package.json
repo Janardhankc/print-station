@@ -1,0 +1,14 @@
+{
+  "name": "chittidukan-print-station",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local Store Print Station web app for ChittiDukan Xerox shops with Passport-Calendar UI, Automate/Manual Approval modes, and direct OS printer spooling.",
+  "type": "module",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

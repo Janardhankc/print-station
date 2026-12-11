@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChittiDukan Print Station — Store Xerox Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">ChittiDukan Print Station</div>
+        <nav class="nav-links" aria-label="Station sections">
+          <button type="button" class="nav-link active" data-tab="calendar">Calendar Queue</button>
+          <button type="button" class="nav-link" data-tab="activity">Print History</button>
+          <button type="button" class="nav-link" data-tab="printers">Printer Setup</button>
+        </nav>
+        <div class="topbar-actions">
+          <button type="button" id="disconnectBtn" class="btn-outline hidden">Disconnect</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Connect View -->
+      <section id="connectView" class="connect-wrap">
+        <div class="connect-card">
+          <h1>Connect Store Xerox Station</h1>
+          <p class="muted">
+            Sign in with your ChittiDukan store owner or staff login to sync customer print uploads directly to your shop printer.
+          </p>
+          <form id="connectForm" class="form-stack">
+            <label class="field">
+              <span>ChittiDukan Server URL</span>
+              <input id="serverUrlInput" type="url" required value="http://127.0.0.1:3000" />
+            </label>
+            <div class="field-grid">
+              <label class="field">
+                <span>Store Phone Number</span>
+                <input id="phoneInput" type="tel" required placeholder="e.g. 9848066666" />
+              </label>
+              <label class="field">
+                <span>Password</span>
+                <input id="passwordInput" type="password" required placeholder="Store password" />
+              </label>
+            </div>
+            <div id="connectError" class="alert-error hidden"></div>
+            <button type="submit" id="connectBtn" class="btn-primary">Connect Print Station</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Workspace View -->
+      <section id="workspaceView" class="workspace hidden">
+        <!-- Station Toolbar -->
+        <section class="panel toolbar-panel">
+          <div class="toolbar-top">
+            <div>
+              <div class="shop-row">
+                <h1 id="shopTitle" class="shop-title">Print Station</h1>
+                <select id="shopSelect" class="select-compact hidden" aria-label="Select store"></select>
+              </div>
+              <div id="stationSub" class="muted-meta">Ready for print requests</div>
+            </div>
+
+            <div class="controls-cluster">
+              <div class="segmented" role="group" aria-label="Print station mode">
+                <button type="button" id="modeAutomateBtn" class="seg-btn">Automate</button>
+                <button type="button" id="modeManualBtn" class="seg-btn">Manual Approval</button>
+              </div>
+
+              <select id="printerSelect" class="select-compact" aria-label="Select Xerox printer"></select>
+              <button type="button" id="refreshPrintersBtn" class="btn-outline">Refresh Printers</button>
+            </div>
+          </div>
+
+          <div class="metrics-strip">
+            <div class="metric-cell">
+              <div class="metric-label">Pending Approval</div>
+              <div id="metricPending" class="metric-value amber tabular">0</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">Printing Now</div>
+              <div id="metricPrinting" class="metric-value teal tabular">0</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">Printed &amp; Ready</div>
+              <div id="metricDone" class="metric-value green tabular">0</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">Automate Filter</div>
+              <select id="scopeSelect" class="select-inline" aria-label="Automate filter">
+                <option value="paid_only">Paid UPI Requests Only</option>
+                <option value="all_pending">All Pending Requests</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Live Pipeline Strip -->
+          <div id="pipelineBox" class="pipeline-box hidden">
+            <div class="pipeline-head">
+              <span id="pipelineTitle" class="pipeline-title">Automate Pipeline</span>
+              <span id="pipelineJob" class="mono-tag"></span>
+            </div>
+            <div class="pipeline-steps">
+              <div id="stepClaim" class="pipe-step">1. Atomic Claim Lock</div>
+              <div id="stepDownload" class="pipe-step">2. Fetching Document</div>
+              <div id="stepPrint" class="pipe-step">3. Sending to Xerox</div>
+              <div id="stepReady" class="pipe-step">4. Printed &amp; Ready</div>
+            </div>
+          </div>
+
+          <div id="stationError" class="alert-error hidden"></div>
+        </section>
+
+        <!-- Tab: Passport Calendar & Selected Day Queue -->
+        <section id="tabCalendar" class="calendar-split">
+          <div class="panel calendar-panel">
+            <div class="cal-header">
+              <h2 id="calMonthTitle" class="cal-title tabular">Month Year</h2>
+              <div class="cal-nav">
+                <button type="button" id="prevMonthBtn" class="btn-icon" aria-label="Previous month">&lsaquo;</button>
+                <button type="button" id="todayBtn" class="btn-outline-sm">Today</button>
+                <button type="button" id="nextMonthBtn" class="btn-icon" aria-label="Next month">&rsaquo;</button>
+              </div>
+            </div>
+
+            <div class="weekdays">
+              <div>Sun</div><div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div>
+            </div>
+
+            <div id="calendarGrid" class="cal-grid"></div>
+
+            <div class="legend">
+              <span><i class="swatch wait"></i> Pending Approval</span>
+              <span><i class="swatch live"></i> Printing</span>
+              <span><i class="swatch ok"></i> Printed / Ready</span>
+              <span><i class="swatch none"></i> No Requests</span>
+            </div>
+          </div>
+
+          <div class="panel queue-panel">
+            <div class="queue-header">
+              <div>
+                <h2 id="selectedDateHeading" class="cal-title">Selected Date</h2>
+                <div id="selectedDateSub" class="muted-meta tabular">0 print requests</div>
+              </div>
+              <div class="segmented" role="group" aria-label="Status filter">
+                <button type="button" class="filter-btn active" data-filter="all">All</button>
+                <button type="button" class="filter-btn" data-filter="pending">Pending</button>
+                <button type="button" class="filter-btn" data-filter="printing">Printing</button>
+                <button type="button" class="filter-btn" data-filter="done">Printed</button>
+              </div>
+            </div>
+
+            <div id="jobsList" class="jobs-list"></div>
+          </div>
+        </section>
+
+        <!-- Tab: Recent Printer Activity -->
+        <section id="tabActivity" class="panel hidden">
+          <h2 class="cal-title">Local Spooler Activity</h2>
+          <p class="muted-meta">Real actions executed by this Print Station on your machine.</p>
+          <div id="activityList" class="activity-list"></div>
+        </section>
+
+        <!-- Tab: Printer Setup -->
+        <section id="tabPrinters" class="panel hidden">
+          <h2 class="cal-title">Connected Machine Printers</h2>
+          <p class="muted-meta">
+            Detected printers via OS print spooler. Choose a hardware Xerox printer or Virtual Xerox Simulator for dry-run checks.
+          </p>
+          <div id="printersList" class="printers-list"></div>
+        </section>
+      </section>
+    </main>
+
+    <!-- Preview Modal -->
+    <div id="previewModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-head">
+          <div>
+            <div id="previewTitle" class="modal-title">Document Preview</div>
+            <div id="previewSub" class="muted-meta"></div>
+          </div>
+          <div class="modal-actions">
+            <button type="button" id="previewApproveBtn" class="btn-primary-sm">Approve &amp; Print</button>
+            <button type="button" id="closePreviewBtn" class="btn-outline-sm">Close</button>
+          </div>
+        </div>
+        <div id="previewBody" class="preview-body"></div>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

@@ -28,12 +28,15 @@ const state = {
   connected: false,
   serverUrl: (process.env.CHITTI_URL || 'http://127.0.0.1:3000').replace(/\/+$/, ''),
   sessionCookie: '',
+  authToken: '',
   user: null,
   shops: [],
   selectedShopId: null,
   mode: 'manual', // 'automate' | 'manual'
   autoScope: 'paid_only', // 'paid_only' | 'all_pending'
   selectedPrinter: 'virtual',
+  selectedPrinterBw: 'virtual',
+  selectedPrinterColor: 'virtual',
   printers: [],
   jobs: [],
   activePipeline: null,
@@ -46,6 +49,337 @@ let pollTimer = null;
 let autoProcessing = false;
 const failedAutoJobIds = new Set();
 const cookieJar = new Map();
+
+function extractJobsList(data) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  const candidates = [
+    data.print_jobs,
+    data.printJobs,
+    data.jobs,
+    data.recent_print_jobs,
+    data.data?.print_jobs,
+    data.data?.printJobs,
+    data.data?.jobs,
+  ];
+  for (const c of candidates) {
+    if (Array.isArray(c)) return c;
+  }
+  return [];
+}
+
+function extractOrdersList(data) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  const candidates = [
+    data.orders,
+    data.recent_orders,
+    data.pending_orders,
+    data.active_orders,
+    data.all_orders,
+    data.records,
+    data.items,
+    data.results,
+    data.data?.orders,
+    data.data?.recent_orders,
+    data.data?.records,
+    data.data,
+  ];
+  for (const c of candidates) {
+    if (Array.isArray(c)) return c;
+  }
+  return [];
+}
+
+function normalizeJob(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const jobId = raw.job_id ?? raw.id ?? raw._id ?? raw.print_job_id;
+  const rawStatus = String(raw.status ?? raw.job_status ?? 'pending').trim().toLowerCase();
+  const rawColor = String(raw.color_mode ?? raw.colorMode ?? raw.type ?? '').toLowerCase();
+  const isColor = /colo[u]?r/i.test(rawColor) || /colo[u]?r/i.test(raw.notes ?? '') || /colo[u]?r/i.test(raw.file_name ?? '');
+  const colorMode = isColor ? 'color' : 'bw';
+
+  return {
+    ...raw,
+    record_type: 'print_job',
+    job_id: jobId,
+    job_number: raw.job_number ?? raw.jobNumber ?? raw.reference ?? `#${jobId ?? 'JOB'}`,
+    file_name: raw.file_name ?? raw.fileName ?? raw.document_name ?? raw.filename ?? raw.title ?? 'Document',
+    file_size: Number(raw.file_size ?? raw.fileSize ?? raw.size ?? 0) || 0,
+    copies: Math.max(1, Number(raw.copies ?? raw.copy_count ?? 1) || 1),
+    color_mode: colorMode,
+    side_mode: String(raw.side_mode ?? raw.sideMode ?? 'single').toLowerCase(),
+    page_size: raw.page_size ?? raw.pageSize ?? 'A4',
+    status: rawStatus || 'pending',
+    created_at:
+      raw.created_at ??
+      raw.createdAt ??
+      raw.uploaded_at ??
+      raw.submitted_at ??
+      raw.updated_at ??
+      raw.updatedAt ??
+      raw.date ??
+      new Date().toISOString(),
+    customer_name: raw.customer_name ?? raw.customerName ?? raw.user_name ?? raw.name ?? 'Customer',
+    customer_phone: raw.customer_phone ?? raw.customerPhone ?? raw.phone ?? '',
+    payment_amount: Number(raw.payment_amount ?? raw.amount ?? raw.total_amount ?? 0) || 0,
+    payment_status: String(raw.payment_status ?? raw.paymentStatus ?? 'unpaid').toLowerCase(),
+    payment_method: raw.payment_method ?? raw.paymentMethod ?? 'upi',
+    mime_type: raw.mime_type ?? raw.mimeType ?? raw.content_type ?? 'application/pdf',
+    notes: raw.notes ?? raw.note ?? raw.instructions ?? '',
+  };
+}
+
+function pickOrderFileInfo(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const arraySources = [
+    raw.attachments,
+    raw.files,
+    raw.documents,
+    raw.uploads,
+    raw.images,
+    raw.print_files,
+    raw.media,
+  ];
+  for (const arr of arraySources) {
+    if (Array.isArray(arr) && arr.length > 0) {
+      const first = arr[0];
+      if (typeof first === 'string' && first.trim()) {
+        return { url: first.trim(), fileName: path.basename(first.split('?')[0]) || 'attachment', mimeType: '', size: 0, id: null };
+      }
+      if (first && typeof first === 'object') {
+        const url = first.file_url ?? first.url ?? first.download_url ?? first.path ?? first.src ?? first.file_path ?? '';
+        const fileName = first.file_name ?? first.fileName ?? first.original_name ?? first.name ?? first.filename ?? (url ? path.basename(String(url).split('?')[0]) : 'attachment');
+        const mimeType = first.mime_type ?? first.mimeType ?? first.content_type ?? first.type ?? '';
+        const size = Number(first.file_size ?? first.fileSize ?? first.size ?? 0) || 0;
+        const id = first.attachment_id ?? first.file_id ?? first.id ?? null;
+        if (url || id) {
+          return { url: String(url || ''), fileName: String(fileName || 'attachment'), mimeType: String(mimeType || ''), size, id };
+        }
+      }
+    }
+  }
+
+  const directUrlFields = [
+    'file_url',
+    'document_url',
+    'attachment_url',
+    'upload_url',
+    'pdf_url',
+    'list_image_url',
+    'prescription_url',
+    'image_url',
+    'media_url',
+    'file_path',
+    'attachment_path',
+  ];
+  for (const field of directUrlFields) {
+    const val = raw[field];
+    if (typeof val === 'string' && val.trim()) {
+      const clean = val.trim();
+      return {
+        url: clean,
+        fileName: raw.file_name ?? raw.fileName ?? (path.basename(clean.split('?')[0]) || 'customer-file'),
+        mimeType: raw.mime_type ?? raw.mimeType ?? '',
+        size: Number(raw.file_size ?? raw.fileSize ?? 0) || 0,
+        id: null,
+      };
+    }
+  }
+
+  const printJobObj = raw.print_job ?? (Array.isArray(raw.print_jobs) ? raw.print_jobs[0] : null);
+  const printJobId = raw.print_job_id ?? printJobObj?.job_id ?? printJobObj?.id ?? null;
+  if (printJobId) {
+    return {
+      url: '',
+      printJobId,
+      fileName: printJobObj?.file_name ?? printJobObj?.fileName ?? raw.file_name ?? 'document.pdf',
+      mimeType: printJobObj?.mime_type ?? printJobObj?.mimeType ?? 'application/pdf',
+      size: Number(printJobObj?.file_size ?? printJobObj?.fileSize ?? 0) || 0,
+      id: null,
+    };
+  }
+
+  return null;
+}
+
+function normalizeOrder(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const orderId = raw.order_id ?? raw.id ?? raw._id;
+  const rawStatus = String(raw.status ?? raw.order_status ?? 'pending').trim().toLowerCase();
+  const itemsRaw = Array.isArray(raw.items)
+    ? raw.items
+    : (Array.isArray(raw.order_items) ? raw.order_items : []);
+  const items = itemsRaw.map((it) => ({
+    name: it.item_name ?? it.name ?? it.product_name ?? it.title ?? 'Item',
+    quantity: Number(it.quantity ?? it.qty ?? 1) || 1,
+    unit: it.unit ?? it.pack_size ?? '',
+    price: Number(it.price ?? it.unit_price ?? it.total_price ?? 0) || 0,
+  }));
+
+  const fileInfo = pickOrderFileInfo(raw);
+
+  let summary = '';
+  if (fileInfo?.fileName) {
+    summary = fileInfo.fileName;
+  } else if (items.length > 0) {
+    const preview = items
+      .slice(0, 3)
+      .map((it) => `${it.quantity}x ${it.name}`)
+      .join(', ');
+    summary = items.length > 3 ? `${preview} +${items.length - 3} more` : preview;
+  } else {
+    const textSnippet = String(raw.raw_list_text ?? raw.order_text ?? raw.list_text ?? raw.notes ?? '').trim();
+    summary = textSnippet ? textSnippet.slice(0, 80) : 'Customer Order';
+  }
+
+  const rawColor = String(raw.color_mode ?? raw.colorMode ?? '').toLowerCase();
+  let isColor = /colo[u]?r/i.test(rawColor);
+  if (!isColor && Array.isArray(items)) {
+    isColor = items.some((it) => /colo[u]?r/i.test(it.name || ''));
+  }
+  if (!isColor) {
+    isColor =
+      /colo[u]?r/i.test(raw.notes ?? '') ||
+      /colo[u]?r/i.test(raw.raw_list_text ?? '') ||
+      /colo[u]?r/i.test(summary);
+  }
+  const colorMode = isColor ? 'color' : 'bw';
+
+  return {
+    ...raw,
+    record_type: 'order',
+    order_id: orderId,
+    job_id: `order-${orderId}`,
+    job_number: raw.order_number ?? raw.orderNumber ?? raw.reference ?? `ORD-${orderId ?? '0'}`,
+    file_name: summary,
+    file_size: fileInfo?.size || 0,
+    file_info: fileInfo,
+    has_file: Boolean(fileInfo),
+    copies: Math.max(1, Number(raw.copies ?? raw.copy_count ?? 1) || 1),
+    color_mode: colorMode,
+    side_mode: String(raw.side_mode ?? raw.sideMode ?? 'single').toLowerCase(),
+    page_size: raw.page_size ?? raw.pageSize ?? 'A4',
+    items,
+    fulfillment_type: String(
+      raw.fulfillment_type ?? raw.fulfilment_type ?? raw.order_type ?? (raw.delivery_address ? 'delivery' : 'pickup'),
+    ).toLowerCase(),
+    delivery_address: raw.delivery_address ?? raw.address ?? '',
+    raw_list_text: raw.raw_list_text ?? raw.order_text ?? raw.list_text ?? '',
+    status: rawStatus || 'pending',
+    created_at:
+      raw.created_at ??
+      raw.createdAt ??
+      raw.ordered_at ??
+      raw.updated_at ??
+      raw.updatedAt ??
+      raw.date ??
+      new Date().toISOString(),
+    customer_name: raw.customer_name ?? raw.customerName ?? raw.user_name ?? raw.name ?? 'Customer',
+    customer_phone: raw.customer_phone ?? raw.customerPhone ?? raw.phone ?? '',
+    payment_amount: Number(raw.total ?? raw.total_amount ?? raw.payment_amount ?? raw.amount ?? raw.subtotal ?? 0) || 0,
+    payment_status: String(raw.payment_status ?? raw.paymentStatus ?? 'unpaid').toLowerCase(),
+    payment_method: raw.payment_method ?? raw.paymentMethod ?? raw.payment_preference ?? 'cash',
+    mime_type: fileInfo?.mimeType || 'application/octet-stream',
+    notes: raw.notes ?? raw.note ?? raw.instructions ?? '',
+  };
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatOrderSlipText(order, shopName) {
+  const lines = [
+    '========================================',
+    `  ${shopName || 'ChittiDukan Store'}`,
+    `  ORDER SLIP: ${order.job_number}`,
+    '========================================',
+    `Date:     ${new Date(order.created_at).toLocaleString('en-IN')}`,
+    `Status:   ${String(order.status || 'pending').toUpperCase()}`,
+    `Customer: ${order.customer_name}${order.customer_phone ? ` (${order.customer_phone})` : ''}`,
+    `Type:     ${String(order.fulfillment_type || 'pickup').toUpperCase()}`,
+  ];
+  if (order.delivery_address) {
+    lines.push(`Address:  ${order.delivery_address}`);
+  }
+  lines.push('----------------------------------------');
+  lines.push('ITEMS:');
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    for (const it of order.items) {
+      const unitStr = it.unit ? ` (${it.unit})` : '';
+      const priceStr = it.price > 0 ? ` — Rs.${it.price}` : '';
+      lines.push(`  - ${it.quantity} x ${it.name}${unitStr}${priceStr}`);
+    }
+  } else if (order.raw_list_text) {
+    lines.push(`  ${order.raw_list_text}`);
+  } else {
+    lines.push(`  ${order.file_name}`);
+  }
+  if (order.notes) {
+    lines.push('----------------------------------------');
+    lines.push(`Notes: ${order.notes}`);
+  }
+  lines.push('----------------------------------------');
+  lines.push(`Total:   Rs.${order.payment_amount}`);
+  lines.push(`Payment: ${order.payment_status === 'paid' ? 'PAID' : 'PAY AT SHOP / COD'} (${String(order.payment_method || 'cash').toUpperCase()})`);
+  lines.push('========================================');
+  return lines.join('\n');
+}
+
+function formatOrderSlipHtml(order, shopName) {
+  const itemsHtml = Array.isArray(order.items) && order.items.length > 0
+    ? order.items
+        .map((it) => `<tr><td>${escapeHtml(it.name)}${it.unit ? ` <span class="muted">(${escapeHtml(it.unit)})</span>` : ''}</td><td class="num">${escapeHtml(it.quantity)}</td><td class="num">${it.price > 0 ? `₹${escapeHtml(it.price)}` : '—'}</td></tr>`)
+        .join('')
+    : `<tr><td colspan="3">${escapeHtml(order.raw_list_text || order.file_name)}</td></tr>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #141e1b; background: #fff; }
+  .slip { max-width: 560px; margin: 0 auto; border: 1px solid #e4e8ec; border-radius: 12px; padding: 20px; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #0b6e4f; }
+  .sub { font-size: 13px; color: #5d6b66; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; font-size: 13px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #e4e8ec; }
+  .label { font-size: 11px; color: #5d6b66; text-transform: uppercase; letter-spacing: 0.04em; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 16px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #f1f4f6; }
+  th { font-size: 11px; color: #5d6b66; text-transform: uppercase; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .muted { color: #5d6b66; font-size: 12px; }
+  .total { display: flex; justify-content: space-between; font-size: 15px; font-weight: 700; padding-top: 8px; }
+  .note { margin-top: 12px; padding: 10px 12px; background: #f8faf9; border-radius: 8px; font-size: 12px; }
+</style>
+</head>
+<body>
+  <div class="slip">
+    <h1>${escapeHtml(shopName || 'ChittiDukan Store')}</h1>
+    <div class="sub">Order ${escapeHtml(order.job_number)} · ${escapeHtml(new Date(order.created_at).toLocaleString('en-IN'))}</div>
+    <div class="grid">
+      <div><div class="label">Customer</div><div>${escapeHtml(order.customer_name)} ${order.customer_phone ? `(${escapeHtml(order.customer_phone)})` : ''}</div></div>
+      <div><div class="label">Status</div><div>${escapeHtml(String(order.status || 'pending').toUpperCase())}</div></div>
+      <div><div class="label">Fulfillment</div><div>${escapeHtml(String(order.fulfillment_type || 'pickup').toUpperCase())}</div></div>
+      <div><div class="label">Payment</div><div>${order.payment_status === 'paid' ? 'Paid' : 'Pay at Shop / COD'} (${escapeHtml(String(order.payment_method || 'cash').toUpperCase())})</div></div>
+      ${order.delivery_address ? `<div style="grid-column: 1 / -1;"><div class="label">Delivery Address</div><div>${escapeHtml(order.delivery_address)}</div></div>` : ''}
+    </div>
+    <table>
+      <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Price</th></tr></thead>
+      <tbody>${itemsHtml}</tbody>
+    </table>
+    <div class="total"><span>Total Amount</span><span>₹${escapeHtml(order.payment_amount)}</span></div>
+    ${order.notes ? `<div class="note"><strong>Note:</strong> ${escapeHtml(order.notes)}</div>` : ''}
+  </div>
+</body>
+</html>`;
+}
 
 function pushActivity(level, jobNumber, message) {
   state.recentActivity.unshift({
@@ -155,7 +489,50 @@ async function detectPrinters() {
   if (!detected.some((p) => p.id === state.selectedPrinter)) {
     state.selectedPrinter = 'virtual';
   }
+  if (!detected.some((p) => p.id === state.selectedPrinterBw)) {
+    state.selectedPrinterBw = state.selectedPrinter || 'virtual';
+  }
+  if (!detected.some((p) => p.id === state.selectedPrinterColor)) {
+    state.selectedPrinterColor = state.selectedPrinter || 'virtual';
+  }
   return detected;
+}
+
+function resolvePrinterForJob(record, overridePrinterId) {
+  if (overridePrinterId && (state.printers.some((p) => p.id === overridePrinterId) || overridePrinterId === 'virtual')) {
+    const pObj = state.printers.find((p) => p.id === overridePrinterId);
+    return {
+      printerId: overridePrinterId,
+      printerName: pObj?.name || overridePrinterId,
+      colorMode: String(record?.color_mode || 'bw').toLowerCase() === 'color' ? 'color' : 'bw',
+      isOverride: true,
+    };
+  }
+
+  const isColor = String(record?.color_mode || '').toLowerCase() === 'color';
+  let targetId = isColor ? state.selectedPrinterColor : state.selectedPrinterBw;
+  if (!targetId || !state.printers.some((p) => p.id === targetId)) {
+    targetId = state.selectedPrinter || 'virtual';
+  }
+  const pObj = state.printers.find((p) => p.id === targetId);
+  return {
+    printerId: targetId,
+    printerName: pObj?.name || targetId,
+    colorMode: isColor ? 'color' : 'bw',
+    isOverride: false,
+  };
+}
+
+function attachPrinterRouting(jobs) {
+  return jobs.map((j) => {
+    const route = resolvePrinterForJob(j);
+    return {
+      ...j,
+      target_printer_id: route.printerId,
+      target_printer_name: route.printerName,
+      route_color_mode: route.colorMode,
+    };
+  });
 }
 
 async function chittiFetch(apiPath, options = {}) {
@@ -166,6 +543,10 @@ async function chittiFetch(apiPath, options = {}) {
     headers.Cookie = Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
   } else if (state.sessionCookie) {
     headers.Cookie = state.sessionCookie;
+  }
+
+  if (state.authToken && !headers.Authorization) {
+    headers.Authorization = `Bearer ${state.authToken}`;
   }
 
   if (options.body && !headers['Content-Type']) {
@@ -198,13 +579,20 @@ async function chittiFetch(apiPath, options = {}) {
   return res;
 }
 
-async function spoolFileToPrinter(filePath, job) {
-  const printerId = state.selectedPrinter;
+async function spoolFileToPrinter(filePath, job, overridePrinterId) {
+  const route = resolvePrinterForJob(job, overridePrinterId);
+  const printerId = route.printerId;
   const copies = Math.max(1, Math.min(500, Number(job.copies) || 1));
+  const modeLabel = route.colorMode === 'color' ? 'Colour' : 'B&W';
 
   if (printerId === 'virtual') {
     await new Promise((r) => setTimeout(r, 750));
-    return { driver: 'virtual', detail: `Simulated ${copies} copy/copies on Virtual Xerox` };
+    return {
+      driver: 'virtual',
+      detail: `Simulated ${copies} copy/copies on [${modeLabel}] ${route.printerName}`,
+      printer: route.printerName,
+      colorMode: route.colorMode,
+    };
   }
 
   if (process.platform === 'win32') {
@@ -219,7 +607,12 @@ async function spoolFileToPrinter(filePath, job) {
       ],
       { shell: false, timeout: 15000 },
     );
-    return { driver: 'win32', detail: `Sent ${copies} copy/copies to ${safePrinter}` };
+    return {
+      driver: 'win32',
+      detail: `Sent ${copies} copy/copies to [${modeLabel}] ${safePrinter}`,
+      printer: safePrinter,
+      colorMode: route.colorMode,
+    };
   }
 
   const args = ['-d', printerId, '-n', String(copies)];
@@ -231,20 +624,33 @@ async function spoolFileToPrinter(filePath, job) {
   if (job.page_size === 'A3' || job.page_size === 'A4' || job.page_size === 'Legal') {
     args.push('-o', `media=${job.page_size}`);
   }
+  if (route.colorMode === 'color') {
+    args.push('-o', 'print-color-mode=color', '-o', 'ColorModel=RGB');
+  } else {
+    args.push('-o', 'print-color-mode=monochrome', '-o', 'ColorModel=Gray');
+  }
   args.push('--', filePath);
 
   await execFileAsync('lp', args, { shell: false, timeout: 15000 });
-  return { driver: 'cups', detail: `Spooled ${copies} copy/copies to ${printerId}` };
+  return {
+    driver: 'cups',
+    detail: `Spooled ${copies} copy/copies to [${modeLabel}] ${printerId}`,
+    printer: printerId,
+    colorMode: route.colorMode,
+  };
 }
 
-async function claimAndPrintJob(job) {
+async function claimAndPrintJob(job, overridePrinterId) {
   const shopId = state.selectedShopId;
   if (!shopId) throw new Error('No store selected');
 
+  const route = resolvePrinterForJob(job, overridePrinterId);
   state.activePipeline = {
     jobNumber: job.job_number,
     fileName: job.file_name,
     stage: 'claiming',
+    printerName: route.printerName,
+    colorMode: route.colorMode,
   };
 
   const claimRes = await chittiFetch(
@@ -270,6 +676,8 @@ async function claimAndPrintJob(job) {
     jobNumber: claimedJob.job_number,
     fileName: claimedJob.file_name,
     stage: 'downloading',
+    printerName: route.printerName,
+    colorMode: route.colorMode,
   };
 
   const fileRes = await chittiFetch(
@@ -294,8 +702,10 @@ async function claimAndPrintJob(job) {
       jobNumber: claimedJob.job_number,
       fileName: claimedJob.file_name,
       stage: 'printing',
+      printerName: route.printerName,
+      colorMode: route.colorMode,
     };
-    const spoolResult = await spoolFileToPrinter(targetPath, claimedJob);
+    const spoolResult = await spoolFileToPrinter(targetPath, claimedJob, overridePrinterId);
 
     await chittiFetch(`/api/seller/shops/${shopId}/print-jobs/${claimedJob.job_id}`, {
       method: 'PATCH',
@@ -306,12 +716,273 @@ async function claimAndPrintJob(job) {
       jobNumber: claimedJob.job_number,
       fileName: claimedJob.file_name,
       stage: 'ready',
+      printerName: route.printerName,
+      colorMode: route.colorMode,
     };
     pushActivity('success', claimedJob.job_number, `${claimedJob.file_name} — ${spoolResult.detail}`);
-    return { printed: true, detail: spoolResult.detail };
+    return { printed: true, detail: spoolResult.detail, printer: route.printerName, colorMode: route.colorMode };
   } finally {
     await fsp.unlink(targetPath).catch(() => {});
   }
+}
+
+async function fetchOrderCustomerFile(order, shopId) {
+  const candidates = [];
+  const info = order.file_info || pickOrderFileInfo(order);
+
+  if (info?.printJobId) {
+    candidates.push({ kind: 'chitti', path: `/api/seller/shops/${shopId}/print-jobs/${info.printJobId}/file`, fileName: info.fileName, mimeType: info.mimeType });
+  }
+  if (info?.url) {
+    const u = info.url;
+    if (u.startsWith('data:')) {
+      const m = u.match(/^data:([^;]+);base64,(.+)$/);
+      if (m) {
+        return {
+          buffer: Buffer.from(m[2], 'base64'),
+          contentType: m[1],
+          fileName: info.fileName || 'customer-file',
+        };
+      }
+    } else if (u.startsWith('/')) {
+      candidates.push({ kind: 'chitti', path: u, fileName: info.fileName, mimeType: info.mimeType });
+    } else if (/^https?:\/\//i.test(u)) {
+      if (u.startsWith(state.serverUrl)) {
+        candidates.push({ kind: 'chitti', path: u.slice(state.serverUrl.length), fileName: info.fileName, mimeType: info.mimeType });
+      } else {
+        candidates.push({ kind: 'external', url: u, fileName: info.fileName, mimeType: info.mimeType });
+      }
+    }
+  }
+  if (info?.id) {
+    candidates.push(
+      { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/attachments/${info.id}/file`, fileName: info.fileName, mimeType: info.mimeType },
+      { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/attachments/${info.id}`, fileName: info.fileName, mimeType: info.mimeType },
+    );
+  }
+
+  // Probe standard ChittiDukan order attachment/file endpoints scoped to this order
+  candidates.push(
+    { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/file`, fileName: info?.fileName || order.file_name, mimeType: info?.mimeType || '' },
+    { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/attachment`, fileName: info?.fileName || order.file_name, mimeType: info?.mimeType || '' },
+    { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/document`, fileName: info?.fileName || order.file_name, mimeType: info?.mimeType || '' },
+    { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/attachments`, fileName: info?.fileName || order.file_name, mimeType: info?.mimeType || '' },
+    { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/files`, fileName: info?.fileName || order.file_name, mimeType: info?.mimeType || '' },
+    { kind: 'chitti', path: `/api/seller/shops/${shopId}/orders/${order.order_id}/print-jobs`, fileName: info?.fileName || order.file_name, mimeType: info?.mimeType || '' },
+  );
+
+  for (const cand of candidates) {
+    try {
+      const res = cand.kind === 'external'
+        ? await fetch(cand.url)
+        : await chittiFetch(cand.path);
+      if (!res.ok) continue;
+      const contentType = String(res.headers.get('content-type') || cand.mimeType || 'application/octet-stream').toLowerCase();
+      // Skip JSON error/metadata responses unless it points to a file or print job
+      if (contentType.includes('application/json')) {
+        const jsonData = await res.json().catch(() => null);
+        const targetObj = Array.isArray(jsonData)
+          ? { attachments: jsonData, print_jobs: jsonData }
+          : (jsonData?.order || jsonData);
+        const nestedInfo = pickOrderFileInfo(targetObj);
+        const nestedPath = nestedInfo?.printJobId
+          ? `/api/seller/shops/${shopId}/print-jobs/${nestedInfo.printJobId}/file`
+          : nestedInfo?.url;
+        if (nestedPath && nestedPath !== cand.path) {
+          const nestedRes = nestedPath.startsWith('/')
+            ? await chittiFetch(nestedPath)
+            : (nestedPath.startsWith(state.serverUrl)
+              ? await chittiFetch(nestedPath.slice(state.serverUrl.length))
+              : await fetch(nestedPath));
+          if (nestedRes.ok && !String(nestedRes.headers.get('content-type') || '').includes('application/json')) {
+            const buf = Buffer.from(await nestedRes.arrayBuffer());
+            if (buf.length > 0) {
+              return {
+                buffer: buf,
+                contentType: nestedRes.headers.get('content-type') || nestedInfo.mimeType || 'application/octet-stream',
+                fileName: nestedInfo.fileName || cand.fileName || 'customer-file',
+              };
+            }
+          }
+        }
+        continue;
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0) continue;
+      const disp = res.headers.get('content-disposition') || '';
+      const dispMatch = disp.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+      const resolvedName = dispMatch?.[1] ? decodeURIComponent(dispMatch[1]) : (cand.fileName || 'customer-file');
+      return {
+        buffer: buf,
+        contentType,
+        fileName: resolvedName,
+      };
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return null;
+}
+
+async function printOrderCustomerFile(order, overridePrinterId) {
+  const shopId = state.selectedShopId;
+  const route = resolvePrinterForJob(order, overridePrinterId);
+  state.activePipeline = {
+    jobNumber: order.job_number,
+    fileName: order.file_name,
+    stage: 'downloading',
+    printerName: route.printerName,
+    colorMode: route.colorMode,
+  };
+
+  const fileData = await fetchOrderCustomerFile(order, shopId);
+  if (!fileData) {
+    state.activePipeline = null;
+    throw new Error('No customer-sent file found on this order');
+  }
+
+  await fsp.mkdir(SPOOL_DIR, { recursive: true });
+  let fileName = sanitizeFileName(fileData.fileName || order.file_name);
+  if (!path.extname(fileName)) {
+    if (fileData.contentType.includes('pdf')) fileName += '.pdf';
+    else if (fileData.contentType.includes('png')) fileName += '.png';
+    else if (fileData.contentType.includes('jpeg') || fileData.contentType.includes('jpg')) fileName += '.jpg';
+  }
+  const safeName = `order-${order.order_id}-${Date.now()}-${fileName}`;
+  const targetPath = path.resolve(SPOOL_DIR, safeName);
+  if (!targetPath.startsWith(SPOOL_DIR + path.sep)) {
+    throw new Error('Invalid spool file path');
+  }
+
+  await fsp.writeFile(targetPath, fileData.buffer);
+
+  try {
+    state.activePipeline = {
+      jobNumber: order.job_number,
+      fileName,
+      stage: 'printing',
+      printerName: route.printerName,
+      colorMode: route.colorMode,
+    };
+    const spoolResult = await spoolFileToPrinter(targetPath, order, overridePrinterId);
+    state.activePipeline = {
+      jobNumber: order.job_number,
+      fileName,
+      stage: 'ready',
+      printerName: route.printerName,
+      colorMode: route.colorMode,
+    };
+    pushActivity('success', order.job_number, `${fileName} — ${spoolResult.detail}`);
+    setTimeout(() => {
+      if (state.activePipeline?.stage === 'ready') {
+        state.activePipeline = null;
+      }
+    }, 2500);
+    return { printed: true, detail: spoolResult.detail, printer: route.printerName, colorMode: route.colorMode };
+  } finally {
+    await fsp.unlink(targetPath).catch(() => {});
+  }
+}
+
+async function enrichOrdersWithDetails(rawOrders, shopId) {
+  const detailed = await Promise.all(
+    rawOrders.slice(0, 25).map(async (ord) => {
+      const oid = ord.order_id ?? ord.id ?? ord._id;
+      if (!oid) return ord;
+      try {
+        const res = await chittiFetch(`/api/seller/shops/${shopId}/orders/${oid}`);
+        if (!res.ok) return ord;
+        const data = await res.json().catch(() => null);
+        if (!data || typeof data !== 'object') return ord;
+        const detailObj = data.order && typeof data.order === 'object' ? data.order : data;
+        return {
+          ...ord,
+          ...detailObj,
+          attachments: detailObj.attachments ?? data.attachments ?? ord.attachments,
+          files: detailObj.files ?? data.files ?? ord.files,
+          print_job: detailObj.print_job ?? data.print_job ?? ord.print_job,
+          print_jobs: detailObj.print_jobs ?? data.print_jobs ?? ord.print_jobs,
+        };
+      } catch {
+        return ord;
+      }
+    }),
+  );
+  return detailed.concat(rawOrders.slice(25));
+}
+
+async function fetchCombinedRecords(shopId) {
+  const [dashOutcome, jobsOutcome, ordersOutcome] = await Promise.allSettled([
+    chittiFetch(`/api/seller/shops/${shopId}/dashboard`),
+    chittiFetch(`/api/seller/shops/${shopId}/print-jobs`),
+    chittiFetch(`/api/seller/shops/${shopId}/orders`),
+  ]);
+
+  const dashRes = dashOutcome.status === 'fulfilled' ? dashOutcome.value : null;
+  const jobsRes = jobsOutcome.status === 'fulfilled' ? jobsOutcome.value : null;
+  const ordersRes = ordersOutcome.status === 'fulfilled' ? ordersOutcome.value : null;
+
+  if (dashRes?.status === 401 || jobsRes?.status === 401 || ordersRes?.status === 401) {
+    return { unauthorized: true };
+  }
+
+  let dashData = null;
+  if (dashRes?.ok) {
+    dashData = await dashRes.json().catch(() => null);
+    if (dashData?.shop) {
+      state.mode = dashData.shop.auto_print_enabled ? 'automate' : 'manual';
+    }
+  }
+
+  let printJobs = [];
+  let jobsError = null;
+  if (jobsRes?.ok) {
+    const data = await jobsRes.json().catch(() => ({}));
+    printJobs = extractJobsList(data).map(normalizeJob);
+  } else if (jobsRes) {
+    const errData = await jobsRes.json().catch(() => ({}));
+    jobsError = errData.error || errData.message || `HTTP ${jobsRes.status}`;
+  } else if (jobsOutcome.status === 'rejected') {
+    jobsError = jobsOutcome.reason instanceof Error ? jobsOutcome.reason.message : 'Failed to fetch print jobs';
+  }
+  if (printJobs.length === 0 && dashData) {
+    printJobs = extractJobsList(dashData).map(normalizeJob);
+  }
+
+  let rawOrders = [];
+  let ordersError = null;
+  if (ordersRes?.ok) {
+    const data = await ordersRes.json().catch(() => ({}));
+    rawOrders = extractOrdersList(data);
+  } else if (ordersRes) {
+    const errData = await ordersRes.json().catch(() => ({}));
+    ordersError = errData.error || errData.message || `HTTP ${ordersRes.status}`;
+  } else if (ordersOutcome.status === 'rejected') {
+    ordersError = ordersOutcome.reason instanceof Error ? ordersOutcome.reason.message : 'Failed to fetch orders';
+  }
+  if (dashData) {
+    const dashOrders = extractOrdersList(dashData);
+    const seenOrderIds = new Set(rawOrders.map((o) => String(o.order_id ?? o.id ?? o._id)));
+    for (const o of dashOrders) {
+      const oid = String(o.order_id ?? o.id ?? o._id);
+      if (!seenOrderIds.has(oid)) {
+        rawOrders.push(o);
+        seenOrderIds.add(oid);
+      }
+    }
+  }
+
+  const enrichedRawOrders = rawOrders.length > 0 ? await enrichOrdersWithDetails(rawOrders, shopId) : [];
+  const orders = enrichedRawOrders.map(normalizeOrder);
+
+  const combined = [...printJobs, ...orders];
+  let errorMsg = null;
+  if (combined.length === 0 && !jobsRes?.ok && !ordersRes?.ok && !dashRes?.ok) {
+    errorMsg = ordersError || jobsError || 'Unable to load shop records';
+  }
+
+  return { unauthorized: false, records: combined, error: errorMsg };
 }
 
 async function syncFromChitti() {
@@ -319,28 +990,18 @@ async function syncFromChitti() {
 
   try {
     const shopId = state.selectedShopId;
-    const [dashRes, jobsRes] = await Promise.all([
-      chittiFetch(`/api/seller/shops/${shopId}/dashboard`),
-      chittiFetch(`/api/seller/shops/${shopId}/print-jobs`),
-    ]);
+    const result = await fetchCombinedRecords(shopId);
 
-    if (dashRes.status === 401 || jobsRes.status === 401) {
+    if (result.unauthorized) {
       state.connected = false;
       state.lastError = 'Store session expired. Please sign in again.';
       return;
     }
 
-    if (dashRes.ok) {
-      const dash = await dashRes.json();
-      if (dash.shop) {
-        state.mode = dash.shop.auto_print_enabled ? 'automate' : 'manual';
-      }
-    }
-
-    if (jobsRes.ok) {
-      const data = await jobsRes.json();
-      const list = Array.isArray(data) ? data : (data.print_jobs || data.jobs || data.data || []);
-      state.jobs = Array.isArray(list) ? list : [];
+    if (result.error) {
+      state.lastError = result.error;
+    } else {
+      state.jobs = result.records;
       state.lastPollAt = new Date().toISOString();
       state.lastError = null;
     }
@@ -349,6 +1010,7 @@ async function syncFromChitti() {
       const candidate = [...state.jobs]
         .reverse()
         .find((j) => {
+          if (j.record_type === 'order') return false;
           if (j.status !== 'pending') return false;
           if (failedAutoJobIds.has(j.job_id)) return false;
           if (state.autoScope === 'paid_only' && j.payment_status !== 'paid') return false;
@@ -382,11 +1044,10 @@ async function syncFromChitti() {
 
 async function refreshJobsOnly() {
   if (!state.connected || !state.selectedShopId) return;
-  const jobsRes = await chittiFetch(`/api/seller/shops/${state.selectedShopId}/print-jobs`);
-  if (jobsRes.ok) {
-    const data = await jobsRes.json();
-    const list = Array.isArray(data) ? data : (data.print_jobs || data.jobs || data.data || []);
-    state.jobs = Array.isArray(list) ? list : [];
+  const result = await fetchCombinedRecords(state.selectedShopId);
+  if (!result.unauthorized && !result.error) {
+    state.jobs = result.records;
+    state.lastPollAt = new Date().toISOString();
   }
 }
 
@@ -408,8 +1069,10 @@ async function handleApiRequest(req, res, pathname) {
       mode: state.mode,
       autoScope: state.autoScope,
       selectedPrinter: state.selectedPrinter,
+      selectedPrinterBw: state.selectedPrinterBw,
+      selectedPrinterColor: state.selectedPrinterColor,
       printers: state.printers,
-      jobs: state.jobs,
+      jobs: attachPrinterRouting(state.jobs),
       activePipeline: state.activePipeline,
       recentActivity: state.recentActivity,
       lastPollAt: state.lastPollAt,
@@ -420,7 +1083,50 @@ async function handleApiRequest(req, res, pathname) {
 
   if (req.method === 'POST' && pathname === '/api/printers/refresh') {
     const printers = await detectPrinters();
-    sendJson(res, 200, { printers, selectedPrinter: state.selectedPrinter });
+    sendJson(res, 200, {
+      printers,
+      selectedPrinter: state.selectedPrinter,
+      selectedPrinterBw: state.selectedPrinterBw,
+      selectedPrinterColor: state.selectedPrinterColor,
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/printers/test-print') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const printerId = body.printerId ? String(body.printerId).trim() : state.selectedPrinter;
+    const colorMode = body.colorMode === 'color' ? 'color' : 'bw';
+    await fsp.mkdir(SPOOL_DIR, { recursive: true });
+    const targetPath = path.resolve(SPOOL_DIR, `test-page-${Date.now()}.txt`);
+    const testContent = [
+      '==================================================',
+      '      ChittiDukan Print Station Test Page',
+      '==================================================',
+      `Printer:   ${printerId}`,
+      `Routing:   ${colorMode === 'color' ? 'COLOUR PRINTER' : 'BLACK & WHITE (B&W) PRINTER'}`,
+      `Store:     ${state.shops.find((s) => s.shop_id === state.selectedShopId)?.name || 'Store'}`,
+      `Timestamp: ${new Date().toISOString()}`,
+      `Status:    Spooler communication test OK`,
+      '==================================================',
+    ].join('\n');
+    await fsp.writeFile(targetPath, testContent, 'utf8');
+    try {
+      const result = await spoolFileToPrinter(
+        targetPath,
+        { copies: 1, side_mode: 'single', page_size: 'A4', color_mode: colorMode },
+        printerId,
+      );
+      pushActivity('info', 'TEST', `Test print sent to ${printerId} (${colorMode.toUpperCase()})`);
+      sendJson(res, 200, { ok: true, detail: result.detail });
+    } finally {
+      await fsp.unlink(targetPath).catch(() => {});
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/sync') {
+    await syncFromChitti();
+    sendJson(res, 200, { ok: true, count: state.jobs.length, lastError: state.lastError });
     return;
   }
 
@@ -436,6 +1142,8 @@ async function handleApiRequest(req, res, pathname) {
 
     state.serverUrl = serverUrl;
     state.sessionCookie = '';
+    state.authToken = '';
+    cookieJar.clear();
     const loginRes = await chittiFetch('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ phone, password }),
@@ -444,6 +1152,11 @@ async function handleApiRequest(req, res, pathname) {
     if (!loginRes.ok) {
       sendJson(res, loginRes.status, { error: loginData.error || 'Store login failed' });
       return;
+    }
+
+    const token = loginData.token || loginData.accessToken || loginData.access_token;
+    if (token) {
+      state.authToken = String(token);
     }
 
     const shops = Array.isArray(loginData.shops) ? loginData.shops : [];
@@ -461,6 +1174,7 @@ async function handleApiRequest(req, res, pathname) {
     state.shops = shops;
     state.selectedShopId = xeroxShop.shop_id;
     state.mode = xeroxShop.auto_print_enabled ? 'automate' : 'manual';
+    state.jobs = [];
     state.lastError = null;
     failedAutoJobIds.clear();
     pushActivity('info', 'STATION', `Connected to ${xeroxShop.name}`);
@@ -474,6 +1188,7 @@ async function handleApiRequest(req, res, pathname) {
   if (req.method === 'POST' && pathname === '/api/disconnect') {
     state.connected = false;
     state.sessionCookie = '';
+    state.authToken = '';
     cookieJar.clear();
     state.user = null;
     state.shops = [];
@@ -491,9 +1206,15 @@ async function handleApiRequest(req, res, pathname) {
   if (req.method === 'PATCH' && pathname === '/api/settings') {
     const body = await readJsonBody(req);
     if (body.selectedShopId !== undefined) {
-      const targetId = Number(body.selectedShopId);
-      if (state.shops.some((s) => s.shop_id === targetId)) {
-        state.selectedShopId = targetId;
+      const matchedShop = state.shops.find((s) => String(s.shop_id) === String(body.selectedShopId));
+      if (matchedShop && String(matchedShop.shop_id) !== String(state.selectedShopId)) {
+        state.selectedShopId = matchedShop.shop_id;
+        state.mode = matchedShop.auto_print_enabled ? 'automate' : 'manual';
+        state.jobs = [];
+        state.activePipeline = null;
+        state.lastError = null;
+        failedAutoJobIds.clear();
+        pushActivity('info', 'STATION', `Switched store to ${matchedShop.name}`);
       }
     }
     if (body.selectedPrinter !== undefined) {
@@ -503,6 +1224,26 @@ async function handleApiRequest(req, res, pathname) {
           state.printers.push({ id: p, name: p, isDefault: false, kind: 'custom' });
         }
         state.selectedPrinter = p;
+      }
+    }
+    if (body.selectedPrinterBw !== undefined) {
+      const p = String(body.selectedPrinterBw).trim();
+      if (p) {
+        if (!state.printers.some((item) => item.id === p)) {
+          state.printers.push({ id: p, name: p, isDefault: false, kind: 'custom' });
+        }
+        state.selectedPrinterBw = p;
+        pushActivity('info', 'PRINTER', `B&W Printer assigned: ${p}`);
+      }
+    }
+    if (body.selectedPrinterColor !== undefined) {
+      const p = String(body.selectedPrinterColor).trim();
+      if (p) {
+        if (!state.printers.some((item) => item.id === p)) {
+          state.printers.push({ id: p, name: p, isDefault: false, kind: 'custom' });
+        }
+        state.selectedPrinterColor = p;
+        pushActivity('info', 'PRINTER', `Colour Printer assigned: ${p}`);
       }
     }
     if (body.autoScope === 'paid_only' || body.autoScope === 'all_pending') {
@@ -526,20 +1267,42 @@ async function handleApiRequest(req, res, pathname) {
       );
     }
     await syncFromChitti();
-    sendJson(res, 200, { ok: true, mode: state.mode, selectedPrinter: state.selectedPrinter });
+    sendJson(res, 200, {
+      ok: true,
+      mode: state.mode,
+      selectedPrinter: state.selectedPrinter,
+      selectedPrinterBw: state.selectedPrinterBw,
+      selectedPrinterColor: state.selectedPrinterColor,
+    });
     return;
   }
 
-  const jobActionMatch = pathname.match(/^\/api\/jobs\/(\d+)\/(approve-print|status|preview)$/);
+  const jobActionMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/(approve-print|status|preview)$/);
   if (jobActionMatch) {
     if (!state.connected || !state.selectedShopId) {
       sendJson(res, 401, { error: 'Not connected to a ChittiDukan store' });
       return;
     }
-    const jobId = Number(jobActionMatch[1]);
+    const jobId = decodeURIComponent(jobActionMatch[1]);
     const action = jobActionMatch[2];
+    const targetRecord = state.jobs.find((j) => String(j.job_id) === String(jobId));
 
     if (req.method === 'GET' && action === 'preview') {
+      if (targetRecord?.record_type === 'order') {
+        const fileData = await fetchOrderCustomerFile(targetRecord, state.selectedShopId);
+        if (!fileData) {
+          sendJson(res, 404, { error: 'No customer file attached to this order' });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': fileData.contentType || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        });
+        res.end(fileData.buffer);
+        return;
+      }
+
       const fileRes = await chittiFetch(
         `/api/seller/shops/${state.selectedShopId}/print-jobs/${jobId}/file`,
       );
@@ -558,13 +1321,20 @@ async function handleApiRequest(req, res, pathname) {
     }
 
     if (req.method === 'POST' && action === 'approve-print') {
-      const targetJob = state.jobs.find((j) => j.job_id === jobId);
-      if (!targetJob) {
-        sendJson(res, 404, { error: 'Print job not found' });
+      const body = await readJsonBody(req).catch(() => ({}));
+      const overridePrinterId = body.printerId ? String(body.printerId).trim() : null;
+      if (!targetRecord) {
+        sendJson(res, 404, { error: 'Record not found' });
         return;
       }
-      failedAutoJobIds.delete(jobId);
-      const result = await claimAndPrintJob(targetJob);
+      if (targetRecord.record_type === 'order') {
+        const result = await printOrderCustomerFile(targetRecord, overridePrinterId);
+        await refreshJobsOnly();
+        sendJson(res, 200, result);
+        return;
+      }
+      failedAutoJobIds.delete(targetRecord.job_id);
+      const result = await claimAndPrintJob(targetRecord, overridePrinterId);
       await refreshJobsOnly();
       sendJson(res, 200, result);
       return;
@@ -573,19 +1343,43 @@ async function handleApiRequest(req, res, pathname) {
     if (req.method === 'PATCH' && action === 'status') {
       const body = await readJsonBody(req);
       const nextStatus = String(body.status || '');
-      const patchRes = await chittiFetch(
-        `/api/seller/shops/${state.selectedShopId}/print-jobs/${jobId}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ status: nextStatus }),
-        },
-      );
+      let patchRes;
+      if (targetRecord?.record_type === 'order') {
+        const oid = targetRecord.order_id;
+        patchRes = await chittiFetch(
+          `/api/seller/shops/${state.selectedShopId}/orders/${oid}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ status: nextStatus }),
+          },
+        );
+        if (patchRes.status === 404) {
+          patchRes = await chittiFetch(
+            `/api/seller/shops/${state.selectedShopId}/orders/${oid}/status`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify({ status: nextStatus }),
+            },
+          );
+        }
+      } else {
+        patchRes = await chittiFetch(
+          `/api/seller/shops/${state.selectedShopId}/print-jobs/${jobId}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ status: nextStatus }),
+          },
+        );
+      }
       const patchData = await patchRes.json().catch(() => ({}));
       if (!patchRes.ok) {
-        sendJson(res, patchRes.status, { error: patchData.error || 'Failed to update job' });
+        sendJson(res, patchRes.status, { error: patchData.error || 'Failed to update record' });
         return;
       }
-      if (nextStatus === 'pending') failedAutoJobIds.delete(jobId);
+      if (nextStatus === 'pending') {
+        failedAutoJobIds.delete(jobId);
+        failedAutoJobIds.delete(Number(jobId));
+      }
       await refreshJobsOnly();
       sendJson(res, 200, patchData);
       return;

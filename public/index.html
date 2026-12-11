@@ -75,8 +75,19 @@
                 <button type="button" id="modeManualBtn" class="seg-btn">Manual Approval</button>
               </div>
 
-              <select id="printerSelect" class="select-compact" aria-label="Select Xerox printer"></select>
+              <div class="printer-targets" role="group" aria-label="Printer routing selection">
+                <label class="printer-target-item" title="Assigned printer for Black & White (B&W) jobs">
+                  <span class="printer-badge-label bw-tag">📄 B&amp;W</span>
+                  <select id="printerSelectBw" class="select-compact" aria-label="Select B&W Xerox printer"></select>
+                </label>
+                <label class="printer-target-item" title="Assigned printer for Colour jobs">
+                  <span class="printer-badge-label color-tag">🎨 Colour</span>
+                  <select id="printerSelectColor" class="select-compact" aria-label="Select Colour Xerox printer"></select>
+                </label>
+              </div>
+
               <button type="button" id="refreshPrintersBtn" class="btn-outline">Refresh Printers</button>
+              <button type="button" id="syncNowBtn" class="btn-outline">Sync Now</button>
             </div>
           </div>
 
@@ -141,6 +152,7 @@
               <span><i class="swatch wait"></i> Pending Approval</span>
               <span><i class="swatch live"></i> Printing</span>
               <span><i class="swatch ok"></i> Printed / Ready</span>
+              <span><i class="swatch other"></i> Other / Rejected</span>
               <span><i class="swatch none"></i> No Requests</span>
             </div>
           </div>
@@ -148,14 +160,20 @@
           <div class="panel queue-panel">
             <div class="queue-header">
               <div>
-                <h2 id="selectedDateHeading" class="cal-title">Selected Date</h2>
+                <h2 id="selectedDateHeading" class="cal-title">All Shop Orders &amp; Print Requests</h2>
                 <div id="selectedDateSub" class="muted-meta tabular">0 print requests</div>
               </div>
-              <div class="segmented" role="group" aria-label="Status filter">
-                <button type="button" class="filter-btn active" data-filter="all">All</button>
-                <button type="button" class="filter-btn" data-filter="pending">Pending</button>
-                <button type="button" class="filter-btn" data-filter="printing">Printing</button>
-                <button type="button" class="filter-btn" data-filter="done">Printed</button>
+              <div class="queue-controls">
+                <div class="segmented" role="group" aria-label="Date scope">
+                  <button type="button" id="scopeAllDatesBtn" class="filter-btn active" data-date-scope="all">All Dates</button>
+                  <button type="button" id="scopeSelectedDateBtn" class="filter-btn" data-date-scope="date">Selected Date</button>
+                </div>
+                <div class="segmented" role="group" aria-label="Status filter">
+                  <button type="button" class="filter-btn active" data-filter="all">All</button>
+                  <button type="button" class="filter-btn" data-filter="pending">Pending</button>
+                  <button type="button" class="filter-btn" data-filter="printing">Printing</button>
+                  <button type="button" class="filter-btn" data-filter="done">Printed</button>
+                </div>
               </div>
             </div>
 
@@ -172,10 +190,49 @@
 
         <!-- Tab: Printer Setup -->
         <section id="tabPrinters" class="panel hidden">
-          <h2 class="cal-title">Connected Machine Printers</h2>
-          <p class="muted-meta">
-            Detected printers via OS print spooler. Choose a hardware Xerox printer or Virtual Xerox Simulator for dry-run checks.
-          </p>
+          <div class="setup-header">
+            <div>
+              <h2 class="cal-title">Connected Machine Printers &amp; Routing</h2>
+              <p class="muted-meta">
+                Assign separate printers for <strong>Black &amp; White (B&amp;W)</strong> and <strong>Colour</strong> jobs. Incoming requests and orders are automatically routed to the matching printer based on customer color specification.
+              </p>
+            </div>
+          </div>
+
+          <div class="printer-assignment-grid">
+            <div class="printer-slot-card">
+              <div class="slot-head">
+                <span class="slot-icon bw-slot">📄</span>
+                <div>
+                  <div class="slot-title">Black &amp; White (B&amp;W) Xerox Printer</div>
+                  <div id="currentBwPrinterLabel" class="muted-meta">Active: —</div>
+                </div>
+              </div>
+              <div class="slot-select-row">
+                <select id="setupSelectBw" class="select-compact" aria-label="B&W Printer"></select>
+                <button type="button" id="testPrintBwBtn" class="btn-outline-sm">Test B&amp;W Print</button>
+              </div>
+            </div>
+
+            <div class="printer-slot-card">
+              <div class="slot-head">
+                <span class="slot-icon color-slot">🎨</span>
+                <div>
+                  <div class="slot-title">Colour Xerox Printer</div>
+                  <div id="currentColorPrinterLabel" class="muted-meta">Active: —</div>
+                </div>
+              </div>
+              <div class="slot-select-row">
+                <select id="setupSelectColor" class="select-compact" aria-label="Colour Printer"></select>
+                <button type="button" id="testPrintColorBtn" class="btn-outline-sm">Test Colour Print</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="printers-detected-heading">
+            <h3 class="cal-title" style="font-size: 14px; margin-top: 24px; margin-bottom: 4px;">Detected Spooler Printers</h3>
+            <span class="muted-meta">Assign hardware printers or Virtual Xerox Simulator below:</span>
+          </div>
           <div id="printersList" class="printers-list"></div>
         </section>
       </section>
@@ -190,6 +247,10 @@
             <div id="previewSub" class="muted-meta"></div>
           </div>
           <div class="modal-actions">
+            <div class="modal-printer-override">
+              <label for="previewPrinterSelect" class="muted-meta">Target Printer:</label>
+              <select id="previewPrinterSelect" class="select-inline" aria-label="Target printer for this job"></select>
+            </div>
             <button type="button" id="previewApproveBtn" class="btn-primary-sm">Approve &amp; Print</button>
             <button type="button" id="closePreviewBtn" class="btn-outline-sm">Close</button>
           </div>

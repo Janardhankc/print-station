@@ -1538,6 +1538,60 @@ async function handleApiRequest(req, res, pathname) {
     return;
   }
 
+  const jobTransformMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/transform$/);
+  if (jobTransformMatch && req.method === 'POST') {
+    const jobId = decodeURIComponent(jobTransformMatch[1]);
+    const targetRecord =
+      state.jobs.find((j) => String(j.job_id) === String(jobId)) ||
+      state.localJobs.find((j) => String(j.job_id) === String(jobId));
+
+    if (!targetRecord) {
+      sendJson(res, 404, { error: 'Job not found' });
+      return;
+    }
+
+    const body = await readJsonBody(req).catch(() => ({}));
+    const fileData = body.fileData;
+    if (!fileData) {
+      sendJson(res, 400, { error: 'Missing transformed file data' });
+      return;
+    }
+
+    const matches = fileData.match(/^data:([^;]+);base64,(.+)$/);
+    if (!matches) {
+      sendJson(res, 400, { error: 'Invalid data URL format' });
+      return;
+    }
+
+    const mimeType = matches[1];
+    const buffer = Buffer.from(matches[2], 'base64');
+
+    await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+    const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? '.jpg' : mimeType.includes('png') ? '.png' : '.bin';
+    const filePath = path.resolve(UPLOADS_DIR, `transformed-${Date.now()}${ext}`);
+    await fsp.writeFile(filePath, buffer);
+
+    if (targetRecord.record_type === 'local') {
+      targetRecord.file_path = filePath;
+      targetRecord.file_size = buffer.length;
+      targetRecord.mime_type = mimeType;
+      await persistLocalJobs();
+    } else {
+      targetRecord.record_type = 'local';
+      targetRecord.file_path = filePath;
+      targetRecord.file_size = buffer.length;
+      targetRecord.mime_type = mimeType;
+      if (!state.localJobs.some((j) => String(j.job_id) === String(targetRecord.job_id))) {
+        state.localJobs.push(targetRecord);
+      }
+      await persistLocalJobs();
+    }
+
+    pushActivity('info', targetRecord.job_number, `Transformed/edited attachment (${targetRecord.file_name})`);
+    sendJson(res, 200, { ok: true, job: targetRecord });
+    return;
+  }
+
   const jobActionMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/(approve-print|status|preview)$/);
   if (jobActionMatch) {
     const jobId = decodeURIComponent(jobActionMatch[1]);

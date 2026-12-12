@@ -731,11 +731,23 @@ async function openPreview(job) {
     activePreviewBlobUrl = blobUrl;
     body.innerHTML = '';
 
-    if (contentType.startsWith('image/')) {
-      const img = document.createElement('img');
-      img.src = blobUrl;
-      img.alt = job.file_name;
-      body.appendChild(img);
+    const toolbar = document.getElementById('imageEditToolbar');
+    const isImage = contentType.startsWith('image/');
+    toolbar?.classList.toggle('hidden', !isImage);
+
+    if (isImage) {
+      currentImageEdit.rotation = 0;
+      currentImageEdit.flipH = false;
+      currentImageEdit.bwEnhance = false;
+      currentImageEdit.originalBlobUrl = blobUrl;
+
+      const imgObj = new Image();
+      imgObj.crossOrigin = 'anonymous';
+      imgObj.onload = () => {
+        currentImageEdit.imgElement = imgObj;
+        renderTransformedImage();
+      };
+      imgObj.src = blobUrl;
     } else {
       const frame = document.createElement('iframe');
       frame.src = blobUrl;
@@ -1542,6 +1554,111 @@ document.getElementById('printerForm')?.addEventListener('submit', async (e) => 
 document.getElementById('setupRefreshPrintersBtn')?.addEventListener('click', async () => {
   await apiJson('/api/printers/refresh', { method: 'POST' });
   await refreshState();
+});
+
+// --- Image Editor State & Transform Logic ---
+let currentImageEdit = {
+  imgElement: null,
+  rotation: 0,
+  flipH: false,
+  bwEnhance: false,
+  originalBlobUrl: null,
+};
+
+function renderTransformedImage() {
+  const body = document.getElementById('previewBody');
+  if (!body || !currentImageEdit.imgElement) return;
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  const img = currentImageEdit.imgElement;
+
+  const rot = (currentImageEdit.rotation % 360 + 360) % 360;
+  const isRotated90or270 = rot === 90 || rot === 270;
+
+  canvas.width = isRotated90or270 ? img.naturalHeight : img.naturalWidth;
+  canvas.height = isRotated90or270 ? img.naturalWidth : img.naturalHeight;
+
+  ctx.save();
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((rot * Math.PI) / 180);
+  if (currentImageEdit.flipH) {
+    ctx.scale(-1, 1);
+  }
+  ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+  ctx.restore();
+
+  if (currentImageEdit.bwEnhance) {
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const data = imgData.data;
+    for (let i = 0; i < data.length; i += 4) {
+      const avg = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+      const val = avg < 140 ? 0 : 255;
+      data[i] = val;
+      data[i + 1] = val;
+      data[i + 2] = val;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  body.innerHTML = '';
+  const resultImg = document.createElement('img');
+  resultImg.src = canvas.toDataURL('image/png');
+  resultImg.alt = 'Edited Preview';
+  body.appendChild(resultImg);
+}
+
+document.getElementById('rotateLeftBtn')?.addEventListener('click', () => {
+  currentImageEdit.rotation -= 90;
+  renderTransformedImage();
+});
+
+document.getElementById('rotateRightBtn')?.addEventListener('click', () => {
+  currentImageEdit.rotation += 90;
+  renderTransformedImage();
+});
+
+document.getElementById('flipHBtn')?.addEventListener('click', () => {
+  currentImageEdit.flipH = !currentImageEdit.flipH;
+  renderTransformedImage();
+});
+
+document.getElementById('bwEnhanceBtn')?.addEventListener('click', () => {
+  currentImageEdit.bwEnhance = !currentImageEdit.bwEnhance;
+  renderTransformedImage();
+});
+
+document.getElementById('resetTransformBtn')?.addEventListener('click', () => {
+  currentImageEdit.rotation = 0;
+  currentImageEdit.flipH = false;
+  currentImageEdit.bwEnhance = false;
+  renderTransformedImage();
+});
+
+document.getElementById('saveTransformBtn')?.addEventListener('click', async () => {
+  if (!ui.previewJob) return;
+  const body = document.getElementById('previewBody');
+  const imgEl = body?.querySelector('img');
+  if (!imgEl || !imgEl.src) return;
+
+  const btn = document.getElementById('saveTransformBtn');
+  btn.disabled = true;
+  const originalText = btn.textContent;
+  btn.textContent = 'Saving...';
+  try {
+    await apiJson(`/api/jobs/${encodeURIComponent(ui.previewJob.job_id)}/transform`, {
+      method: 'POST',
+      body: JSON.stringify({ fileData: imgEl.src }),
+    });
+    document.getElementById('previewModal')?.classList.add('hidden');
+    revokePreviewUrl();
+    await refreshState();
+  } catch (err) {
+    alert(err instanceof Error ? err.message : 'Failed to save edited image');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
 });
 
 void refreshState();

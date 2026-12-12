@@ -1195,6 +1195,23 @@ h1, h2, h3 {
   border-color: var(--accent);
 }
 
+.image-edit-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+.toolbar-label {
+  font-weight: 700;
+  color: var(--muted);
+  margin-right: 4px;
+}
+
 @media (max-width: 900px) {
   .calendar-split {
     grid-template-columns: 1fr;

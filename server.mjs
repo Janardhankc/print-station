@@ -667,11 +667,12 @@ async function spoolFileToPrinter(filePath, job, overridePrinterId) {
   const hostIp = pObj?.hostIp || (printerId.startsWith('net_') ? printerId.replace(/^net_/, '').replace(/_/g, '.') : (/^(\d{1,3}\.){3}\d{1,3}$/.test(printerId) ? printerId : null));
 
   if (hostIp) {
+    let socketErr = null;
     try {
       const fileBuf = await fsp.readFile(filePath);
       const port = Number(pObj?.port) || 9100;
       await new Promise((resolve, reject) => {
-        const client = net.createConnection({ host: hostIp, port, timeout: 8000 }, () => {
+        const client = net.createConnection({ host: hostIp, port, timeout: 5000 }, () => {
           for (let i = 0; i < copies; i++) {
             client.write(fileBuf);
           }
@@ -691,28 +692,39 @@ async function spoolFileToPrinter(filePath, job, overridePrinterId) {
         colorMode: route.colorMode,
       };
     } catch (netErr) {
-      console.warn(`Direct socket printing to ${hostIp} failed, falling back to CUPS/win32:`, netErr.message);
+      socketErr = netErr;
+      console.warn(`Direct socket printing to ${hostIp} failed:`, netErr.message);
+    }
+
+    if (pObj?.kind === 'network' || printerId.startsWith('net_')) {
+      throw new Error(
+        `Network Printer (${hostIp}) is unreachable. Please verify that the printer is powered on, connected to IP ${hostIp}, and accepting jobs on port 9100. (${socketErr?.message || 'Connection failed'})`,
+      );
     }
   }
 
   if (process.platform === 'win32') {
     const safePrinter = printerId.replace(/["'`$]/g, '');
-    await execFileAsync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `Start-Process -FilePath '${filePath.replace(/'/g, "''")}' -Verb PrintTo -ArgumentList '${safePrinter.replace(/'/g, "''")}'`,
-      ],
-      { shell: false, timeout: 15000 },
-    );
-    return {
-      driver: 'win32',
-      detail: `Sent ${copies} copy/copies to [${modeLabel}] ${safePrinter}`,
-      printer: safePrinter,
-      colorMode: route.colorMode,
-    };
+    try {
+      await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `Start-Process -FilePath '${filePath.replace(/'/g, "''")}' -Verb PrintTo -ArgumentList '${safePrinter.replace(/'/g, "''")}'`,
+        ],
+        { shell: false, timeout: 15000 },
+      );
+      return {
+        driver: 'win32',
+        detail: `Sent ${copies} copy/copies to [${modeLabel}] ${safePrinter}`,
+        printer: safePrinter,
+        colorMode: route.colorMode,
+      };
+    } catch (winErr) {
+      throw new Error(`Windows printer "${safePrinter}" error: ${winErr.message}`);
+    }
   }
 
   const args = ['-d', printerId, '-n', String(copies)];
@@ -731,13 +743,21 @@ async function spoolFileToPrinter(filePath, job, overridePrinterId) {
   }
   args.push('--', filePath);
 
-  await execFileAsync('lp', args, { shell: false, timeout: 15000 });
-  return {
-    driver: 'cups',
-    detail: `Spooled ${copies} copy/copies to [${modeLabel}] ${printerId}`,
-    printer: printerId,
-    colorMode: route.colorMode,
-  };
+  try {
+    await execFileAsync('lp', args, { shell: false, timeout: 15000 });
+    return {
+      driver: 'cups',
+      detail: `Spooled ${copies} copy/copies to [${modeLabel}] ${printerId}`,
+      printer: printerId,
+      colorMode: route.colorMode,
+    };
+  } catch (lpErr) {
+    const rawMsg = lpErr instanceof Error ? lpErr.message : String(lpErr);
+    if (rawMsg.includes('No such file or directory') || rawMsg.includes('unknown destination') || rawMsg.includes('not found')) {
+      throw new Error(`Printer destination "${printerId}" is not installed in OS printer settings.`);
+    }
+    throw new Error(`Printer error (${printerId}): ${rawMsg}`);
+  }
 }
 
 async function claimAndPrintJob(job, overridePrinterId) {

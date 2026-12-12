@@ -1480,59 +1480,68 @@ window.addEventListener('paste', async (e) => {
   }
 });
 
-// Add Network Printer Modal Wiring
-const addPrinterModal = document.getElementById('addPrinterModal');
-const openAddToolbarBtn = document.getElementById('openAddPrinterToolbarBtn');
-const openAddTabBtn = document.getElementById('openAddPrinterTabBtn');
-const closeAddBtn = document.getElementById('closeAddPrinterBtn');
-const cancelAddBtn = document.getElementById('cancelAddPrinterBtn');
-const addPrinterForm = document.getElementById('addPrinterForm');
-
-function openAddPrinterModal() {
-  document.getElementById('addPrinterError')?.classList.add('hidden');
-  addPrinterModal?.classList.remove('hidden');
+// --- Add Printer Modal Logic ---
+function openPrinterModal() {
+  document.getElementById('printerError')?.classList.add('hidden');
+  const nameInput = document.getElementById('addPrinterNameInput');
+  const portInput = document.getElementById('addPrinterPortInput');
+  const presetSelect = document.getElementById('printerPresetSelect');
+  if (nameInput) nameInput.value = '';
+  if (portInput) portInput.value = '';
+  if (presetSelect) presetSelect.value = '';
+  document.getElementById('printerModal')?.classList.remove('hidden');
 }
 
-function closeAddPrinterModal() {
-  addPrinterModal?.classList.add('hidden');
+function closePrinterModal() {
+  document.getElementById('printerModal')?.classList.add('hidden');
 }
 
-openAddToolbarBtn?.addEventListener('click', openAddPrinterModal);
-openAddTabBtn?.addEventListener('click', openAddPrinterModal);
-closeAddBtn?.addEventListener('click', closeAddPrinterModal);
-cancelAddBtn?.addEventListener('click', closeAddPrinterModal);
+document.getElementById('openAddPrinterModalBtn')?.addEventListener('click', openPrinterModal);
+document.getElementById('closePrinterModalBtn')?.addEventListener('click', closePrinterModal);
+document.getElementById('cancelPrinterModalBtn')?.addEventListener('click', closePrinterModal);
 
-addPrinterForm?.addEventListener('submit', async (e) => {
+document.getElementById('printerPresetSelect')?.addEventListener('change', (e) => {
+  const val = e.target.value;
+  if (val) {
+    const nameInput = document.getElementById('addPrinterNameInput');
+    if (nameInput) nameInput.value = val;
+  }
+});
+
+document.getElementById('printerForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const errBox = document.getElementById('addPrinterError');
-  const saveBtn = document.getElementById('savePrinterBtn');
-  errBox?.classList.add('hidden');
+  const errorEl = document.getElementById('printerError');
+  errorEl?.classList.add('hidden');
 
-  const ipOrUri = document.getElementById('printerIpInput')?.value?.trim();
-  const displayName = document.getElementById('printerNameInput')?.value?.trim();
-  const targetType = document.getElementById('printerTargetTypeSelect')?.value || 'both';
+  const name = document.getElementById('addPrinterNameInput')?.value.trim();
+  const portUri = document.getElementById('addPrinterPortInput')?.value.trim();
 
-  if (!ipOrUri) return;
-
-  saveBtn.disabled = true;
-  saveBtn.textContent = 'Testing & Connecting...';
+  if (!name) {
+    if (errorEl) {
+      errorEl.textContent = 'Please enter a printer name.';
+      errorEl.classList.remove('hidden');
+    }
+    return;
+  }
 
   try {
     await apiJson('/api/printers/add', {
       method: 'POST',
-      body: JSON.stringify({ ipOrUri, displayName, targetType }),
+      body: JSON.stringify({ name, portUri }),
     });
-    closeAddPrinterModal();
+    closePrinterModal();
     await refreshState();
   } catch (err) {
-    if (errBox) {
-      errBox.textContent = err instanceof Error ? err.message : 'Could not add printer';
-      errBox.classList.remove('hidden');
+    if (errorEl) {
+      errorEl.textContent = err instanceof Error ? err.message : 'Failed to add printer';
+      errorEl.classList.remove('hidden');
     }
-  } finally {
-    saveBtn.disabled = false;
-    saveBtn.textContent = 'Add & Connect Printer';
   }
+});
+
+document.getElementById('setupRefreshPrintersBtn')?.addEventListener('click', async () => {
+  await apiJson('/api/printers/refresh', { method: 'POST' });
+  await refreshState();
 });
 
 void refreshState();

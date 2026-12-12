@@ -86,7 +86,6 @@
                 </label>
               </div>
 
-              <button type="button" id="openAddPrinterToolbarBtn" class="btn-primary">🌐 + Add Network Printer</button>
               <button type="button" id="refreshPrintersBtn" class="btn-outline">Refresh Printers</button>
               <button type="button" id="syncNowBtn" class="btn-outline">Sync Now</button>
             </div>
@@ -208,14 +207,17 @@
 
         <!-- Tab: Printer Setup -->
         <section id="tabPrinters" class="panel hidden">
-          <div class="setup-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+          <div class="setup-header">
             <div>
               <h2 class="cal-title">Connected Machine Printers &amp; Routing</h2>
               <p class="muted-meta">
                 Assign separate printers for <strong>Black &amp; White (B&amp;W)</strong> and <strong>Colour</strong> jobs. Incoming requests and orders are automatically routed to the matching printer based on customer color specification.
               </p>
             </div>
-            <button type="button" id="openAddPrinterTabBtn" class="btn-primary-sm">🌐 + Add Network Printer</button>
+            <div class="setup-header-actions" style="display:flex; gap:8px; align-items:center;">
+              <button type="button" id="openAddPrinterModalBtn" class="btn-primary-sm">+ Add Hardware Printer</button>
+              <button type="button" id="setupRefreshPrintersBtn" class="btn-outline-sm">Refresh Printers</button>
+            </div>
           </div>
 
           <div class="printer-assignment-grid">
@@ -536,42 +538,46 @@
       </div>
     </div>
 
-    <!-- Add Network Printer Modal -->
-    <div id="addPrinterModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <!-- Add Printer Modal -->
+    <div id="printerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="modal-card modal-medium">
         <div class="modal-head">
           <div>
-            <div class="modal-title">🌐 Add Network or Local Printer</div>
-            <div class="muted-meta">Connect your store printer via IP address (e.g. 192.168.1.50) or queue name</div>
+            <div class="modal-title">🖨️ Add Hardware or Network Printer</div>
+            <div class="muted-meta">Connect a USB printer, Wi-Fi network printer, or IP print queue</div>
           </div>
-          <button type="button" id="closeAddPrinterBtn" class="btn-icon" aria-label="Close modal">&times;</button>
+          <button type="button" id="closePrinterModalBtn" class="btn-icon" aria-label="Close modal">&times;</button>
         </div>
 
-        <form id="addPrinterForm" class="upload-form">
+        <form id="printerForm" class="upload-form">
           <label class="field">
-            <span>Printer IP Address, Hostname, or OS Name</span>
-            <input id="printerIpInput" type="text" required placeholder="e.g. 192.168.1.50 or Xerox_B210" />
-          </label>
-
-          <label class="field">
-            <span>Printer Display Name (Optional)</span>
-            <input id="printerNameInput" type="text" placeholder="e.g. Shop Main Xerox Printer" />
-          </label>
-
-          <label class="field">
-            <span>Assign To Job Type</span>
-            <select id="printerTargetTypeSelect" class="select-field">
-              <option value="both">Both B&amp;W and Colour Jobs</option>
-              <option value="bw">Black &amp; White (B&amp;W) Jobs Only</option>
-              <option value="color">Colour Jobs Only</option>
+            <span>Quick Presets (Xerox / Laser / InkTank)</span>
+            <select id="printerPresetSelect" class="select-field">
+              <option value="">-- Choose Preset or Enter Custom Below --</option>
+              <option value="Xerox WorkCentre 5335 (B&W High-Speed)">Xerox WorkCentre 5335 (B&W High-Speed)</option>
+              <option value="Xerox VersaLink C405 (Colour Office MFP)">Xerox VersaLink C405 (Colour Office MFP)</option>
+              <option value="HP LaserJet Pro M126nw (B&W)">HP LaserJet Pro M126nw (B&W)</option>
+              <option value="Epson EcoTank L3210 (Colour InkTank)">Epson EcoTank L3210 (Colour InkTank)</option>
+              <option value="Brother DCP-T720DW (Colour MFP)">Brother DCP-T720DW (Colour MFP)</option>
+              <option value="Canon imageRUNNER 2004N (B&W)">Canon imageRUNNER 2004N (B&W)</option>
             </select>
           </label>
 
-          <div id="addPrinterError" class="alert-error hidden"></div>
+          <label class="field">
+            <span>Printer Name / Model</span>
+            <input type="text" id="addPrinterNameInput" required placeholder="e.g. Shop Counter Xerox B&W" />
+          </label>
+
+          <label class="field">
+            <span>Port / IP Address / USB URI (Optional)</span>
+            <input type="text" id="addPrinterPortInput" placeholder="e.g. USB001, 192.168.1.50, or CUPS queue" />
+          </label>
+
+          <div id="printerError" class="alert-error hidden"></div>
 
           <div class="modal-foot">
-            <button type="button" id="cancelAddPrinterBtn" class="btn-outline">Cancel</button>
-            <button type="submit" id="savePrinterBtn" class="btn-primary">Add &amp; Connect Printer</button>
+            <button type="button" id="cancelPrinterModalBtn" class="btn-outline">Cancel</button>
+            <button type="submit" class="btn-primary">Add Printer</button>
           </div>
         </form>
       </div>

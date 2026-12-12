@@ -1604,7 +1604,20 @@ document.getElementById('editForm')?.addEventListener('submit', (e) => {
   void submitEdit(false);
 });
 
-// Wire WhatsApp buttons to open the compact in-app pop-up directly
+function openWaWebPopup() {
+  const width = 1000;
+  const height = 750;
+  const left = Math.max(0, Math.round((window.screen.width - width) / 2));
+  const top = Math.max(0, Math.round((window.screen.height - height) / 2));
+  window.open(
+    'https://web.whatsapp.com',
+    'WhatsAppWebPopup',
+    `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes,status=no,location=no,toolbar=no,menubar=no`,
+  );
+}
+
+// Wire WhatsApp buttons
+document.getElementById('openWaPopupBtn')?.addEventListener('click', openWaWebPopup);
 document.getElementById('openWhatsappBtn')?.addEventListener('click', () => openWaMiniPopup('inbox'));
 document.getElementById('quickBarQrBtn')?.addEventListener('click', () => openWaMiniPopup('qr'));
 document.getElementById('closeWaModalBtn')?.addEventListener('click', closeWhatsappModal);

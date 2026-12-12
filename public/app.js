@@ -159,12 +159,14 @@ function render(state) {
     connectView.classList.remove('hidden');
     workspaceView.classList.add('hidden');
     disconnectBtn.classList.add('hidden');
+    document.getElementById('waFloatWidget')?.classList.add('hidden');
     return;
   }
 
   connectView.classList.add('hidden');
   workspaceView.classList.remove('hidden');
   disconnectBtn.classList.remove('hidden');
+  document.getElementById('waFloatWidget')?.classList.remove('hidden');
 
   if (String(ui.lastShopId) !== String(state.selectedShopId)) {
     ui.lastShopId = state.selectedShopId;
@@ -302,6 +304,7 @@ function render(state) {
   renderQueue(jobs);
   renderActivity(state.recentActivity || []);
   renderPrinters(state.printers || [], state.selectedPrinter);
+  renderWaMiniPopup(jobs);
 }
 
 function renderCalendar(jobs) {
@@ -591,18 +594,39 @@ function renderPrinters(printers, selectedPrinter) {
   const bwId = ui.lastState?.selectedPrinterBw || 'virtual';
   const colorId = ui.lastState?.selectedPrinterColor || 'virtual';
 
+  const scanInfo = ui.lastState?.lastPrinterScan;
+  if (scanInfo) {
+    const notice = el(
+      'div',
+      scanInfo.osCount > 0 ? 'muted-meta' : 'alert-warning',
+      scanInfo.osCount > 0
+        ? `${scanInfo.message}`
+        : `No hardware printers detected on this host. ${scanInfo.message || ''}`.trim(),
+    );
+    notice.style.marginBottom = '8px';
+    list.appendChild(notice);
+  }
+
   for (const p of printers) {
     const row = el('div', 'printer-row');
     const nameCol = el('div');
     nameCol.appendChild(el('div', 'job-title', p.name));
+    const kindLabel =
+      p.kind === 'virtual'
+        ? 'Dry-Run Simulator'
+        : p.kind === 'os'
+          ? (p.isSoftware ? 'OS Virtual Printer' : 'OS Detected Hardware')
+          : 'Manually Added';
+    const metaParts = [kindLabel];
+    if (p.portUri) metaParts.push(`Port: ${p.portUri}`);
+    if (p.driver) metaParts.push(`Driver: ${p.driver}`);
     const isBw = p.id === bwId;
     const isColor = p.id === colorId;
     const tags = [];
     if (isBw) tags.push('📄 B&W Default');
     if (isColor) tags.push('🎨 Colour Default');
-    if (tags.length > 0) {
-      nameCol.appendChild(el('div', 'muted-meta tabular', `Active for: ${tags.join(' & ')}`));
-    }
+    if (tags.length > 0) metaParts.push(`Active for: ${tags.join(' & ')}`);
+    nameCol.appendChild(el('div', 'muted-meta tabular', metaParts.join(' · ')));
     row.appendChild(nameCol);
 
     const actionsCol = el('div', 'printer-role-actions');
@@ -1312,6 +1336,12 @@ function updateWhatsAppDisplay(rawPhone) {
   const qrApiUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(waUrl)}`;
   const qrImg = document.getElementById('waQrImage');
   if (qrImg) qrImg.src = qrApiUrl;
+  const miniQrImg = document.getElementById('waMiniQrImg');
+  if (miniQrImg) miniQrImg.src = qrApiUrl;
+  const miniPhoneLabel = document.getElementById('waMiniPhoneLabel');
+  if (miniPhoneLabel) miniPhoneLabel.textContent = displayPhone || 'No number set';
+  const miniPhoneInput = document.getElementById('waMiniPhoneInput');
+  if (miniPhoneInput && document.activeElement !== miniPhoneInput) miniPhoneInput.value = cleanPhone;
 }
 
 function openWhatsappModal() {
@@ -1323,6 +1353,182 @@ function openWhatsappModal() {
 function closeWhatsappModal() {
   document.getElementById('whatsappModal')?.classList.add('hidden');
 }
+
+// --- Floating In-App WhatsApp & Uploads Pop-up Logic ---
+function switchWaMiniTab(tab = 'inbox') {
+  document.querySelectorAll('.wa-mini-tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.waTab === tab);
+  });
+  document.getElementById('waTabInbox')?.classList.toggle('hidden', tab !== 'inbox');
+  document.getElementById('waTabUpload')?.classList.toggle('hidden', tab !== 'upload');
+  document.getElementById('waTabQr')?.classList.toggle('hidden', tab !== 'qr');
+  if (tab === 'qr') {
+    updateWhatsAppDisplay(getShopWhatsAppNumber());
+  }
+}
+
+function openWaMiniPopup(tab = 'inbox') {
+  const popup = document.getElementById('waMiniPopup');
+  if (!popup) return;
+  popup.classList.remove('hidden');
+  switchWaMiniTab(tab);
+  renderWaMiniPopup(ui.lastState?.jobs || []);
+}
+
+function closeWaMiniPopup() {
+  document.getElementById('waMiniPopup')?.classList.add('hidden');
+}
+
+function renderWaMiniPopup(allJobs) {
+  const jobs = Array.isArray(allJobs) ? allJobs : [];
+  const uploadsAndWa = jobs.filter(
+    (j) =>
+      j.record_type === 'local' ||
+      String(j.source || '').toLowerCase() === 'whatsapp' ||
+      String(j.source || '').toLowerCase() === 'manual' ||
+      String(j.source || '').toLowerCase() === 'walkin',
+  );
+  // Sort newest first
+  const sorted = [...uploadsAndWa].sort((a, b) => {
+    const da = getJobDate(a)?.getTime() || 0;
+    const db = getJobDate(b)?.getTime() || 0;
+    return db - da;
+  });
+
+  const pendingCount = sorted.filter((j) => isPendingStatus(j.status)).length;
+  const badge = document.getElementById('waFloatBadge');
+  if (badge) {
+    badge.textContent = String(pendingCount);
+    badge.classList.toggle('hidden', pendingCount === 0);
+  }
+
+  const listEl = document.getElementById('waMiniList');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+
+  if (sorted.length === 0) {
+    const empty = el('div', 'wa-mini-empty');
+    empty.appendChild(el('div', '', 'No WhatsApp or uploaded files yet.'));
+    empty.appendChild(el('div', 'muted-meta', 'Paste with Ctrl+V or use Drop / Paste tab to add a file right inside Print Station.'));
+    const addBtn = el('button', 'btn-primary-sm', '+ Upload File');
+    addBtn.type = 'button';
+    addBtn.style.marginTop = '10px';
+    addBtn.addEventListener('click', () => openUploadModal(null, 'walkin'));
+    empty.appendChild(addBtn);
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const job of sorted) {
+    const isWa = String(job.source || '').toLowerCase() === 'whatsapp';
+    const item = el('div', 'wa-mini-item');
+    item.title = 'Click to open & print inside Print Station';
+
+    const info = el('div', 'wa-mini-item-info');
+    info.appendChild(el('div', 'wa-mini-item-title', job.file_name || job.job_number));
+    const specs = `${job.customer_name || (isWa ? 'WhatsApp' : 'Walk-in')} · ${job.copies || 1}x ${job.color_mode === 'color' ? 'Colour' : 'B&W'} · ${statusText(job.status, job.record_type)}`;
+    info.appendChild(el('div', 'wa-mini-item-meta tabular', specs));
+    item.appendChild(info);
+
+    const actions = el('div', 'wa-mini-item-actions');
+    const srcBadge = el('span', `wa-mini-source ${isWa ? 'wa' : 'walkin'}`, isWa ? 'WA' : 'File');
+    actions.appendChild(srcBadge);
+
+    if (isPendingStatus(job.status)) {
+      const printNowBtn = el('button', 'btn-primary-sm', 'Print');
+      printNowBtn.type = 'button';
+      printNowBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        printNowBtn.disabled = true;
+        printNowBtn.textContent = '...';
+        try {
+          await apiJson(`/api/jobs/${encodeURIComponent(job.job_id)}/approve-print`, {
+            method: 'POST',
+            body: JSON.stringify({ printerId: job.target_printer_id }),
+          });
+          await refreshState();
+        } catch (err) {
+          const errEl = document.getElementById('stationError');
+          if (errEl) {
+            errEl.textContent = err instanceof Error ? err.message : 'Unable to print';
+            errEl.classList.remove('hidden');
+          }
+          printNowBtn.disabled = false;
+          printNowBtn.textContent = 'Print';
+        }
+      });
+      actions.appendChild(printNowBtn);
+    }
+
+    item.appendChild(actions);
+    item.addEventListener('click', () => {
+      void openPreview(job);
+    });
+    listEl.appendChild(item);
+  }
+}
+
+document.getElementById('waFloatBtn')?.addEventListener('click', () => {
+  const popup = document.getElementById('waMiniPopup');
+  if (!popup) return;
+  if (popup.classList.contains('hidden')) {
+    openWaMiniPopup('inbox');
+  } else {
+    closeWaMiniPopup();
+  }
+});
+
+document.getElementById('closeWaMiniBtn')?.addEventListener('click', closeWaMiniPopup);
+
+document.querySelectorAll('.wa-mini-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    switchWaMiniTab(btn.dataset.waTab || 'inbox');
+  });
+});
+
+const waMiniDropZone = document.getElementById('waMiniDropZone');
+document.getElementById('waMiniBrowseBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  openUploadModal(null, 'whatsapp');
+});
+waMiniDropZone?.addEventListener('click', () => openUploadModal(null, 'whatsapp'));
+['dragenter', 'dragover'].forEach((eventName) => {
+  waMiniDropZone?.addEventListener(eventName, (e) => {
+    e.preventDefault();
+    waMiniDropZone.classList.add('drag-over');
+  });
+});
+['dragleave', 'drop'].forEach((eventName) => {
+  waMiniDropZone?.addEventListener(eventName, (e) => {
+    e.preventDefault();
+    waMiniDropZone.classList.remove('drag-over');
+  });
+});
+waMiniDropZone?.addEventListener('drop', async (e) => {
+  const file = e.dataTransfer?.files?.[0];
+  if (file) {
+    await handleUploadedBlob(file, 'whatsapp');
+  }
+});
+
+document.getElementById('waMiniSavePhoneBtn')?.addEventListener('click', async () => {
+  const val = document.getElementById('waMiniPhoneInput')?.value.trim();
+  if (!val) return;
+  try {
+    await apiJson('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ whatsappNumber: val }),
+    });
+    updateWhatsAppDisplay(val);
+    await refreshState();
+  } catch (err) {
+    console.error('Failed to update WhatsApp number:', err);
+  }
+});
+
+document.getElementById('waMiniOpenFullBtn')?.addEventListener('click', () => {
+  openWhatsappModal();
+});
 
 // Wire Upload & WhatsApp buttons
 document.getElementById('openUploadBtn')?.addEventListener('click', () => openUploadModal(null, 'walkin'));
@@ -1351,9 +1557,9 @@ document.getElementById('editForm')?.addEventListener('submit', (e) => {
   void submitEdit(false);
 });
 
-// Wire WhatsApp modal buttons
-document.getElementById('openWhatsappBtn')?.addEventListener('click', openWhatsappModal);
-document.getElementById('quickBarQrBtn')?.addEventListener('click', openWhatsappModal);
+// Wire WhatsApp buttons to open the compact in-app pop-up directly
+document.getElementById('openWhatsappBtn')?.addEventListener('click', () => openWaMiniPopup('inbox'));
+document.getElementById('quickBarQrBtn')?.addEventListener('click', () => openWaMiniPopup('qr'));
 document.getElementById('closeWaModalBtn')?.addEventListener('click', closeWhatsappModal);
 document.getElementById('doneWaModalBtn')?.addEventListener('click', closeWhatsappModal);
 document.getElementById('saveWaPhoneBtn')?.addEventListener('click', async () => {
@@ -1530,17 +1736,34 @@ document.getElementById('scanSystemPrintersBtn')?.addEventListener('click', asyn
   try {
     const data = await apiJson('/api/printers/scan', { method: 'POST' });
     listEl.innerHTML = '';
-    const printers = data.printers || [];
+    const printers = (data.printers || []).filter((p) => p.kind === 'os');
+    const summaryText = Array.isArray(data.methodsTried) && data.methodsTried.length > 0
+      ? data.methodsTried
+          .map((m) => `${m.name}: ${m.status === 'found' ? `${m.count} found` : m.status === 'none' ? (m.detail || 'none') : 'unavailable'}`)
+          .join(' · ')
+      : '';
+
     if (printers.length === 0) {
-      listEl.appendChild(el('div', 'muted-meta', 'No printers detected on this system.'));
+      const emptyWrap = el('div', 'scanned-empty-state');
+      emptyWrap.appendChild(el('div', 'scanned-empty-title', 'No printers detected on this system'));
+      if (data.message) {
+        emptyWrap.appendChild(el('div', 'muted-meta', data.message));
+      }
+      if (summaryText) {
+        emptyWrap.appendChild(el('div', 'muted-meta', `Checks run — ${summaryText}`));
+      }
+      listEl.appendChild(emptyWrap);
       return;
     }
 
     for (const p of printers) {
       const item = el('div', 'scanned-printer-item');
       const info = el('div');
-      info.appendChild(el('div', '', p.name));
-      info.appendChild(el('span', 'muted-meta', `Kind: ${p.kind || 'os'} · ID: ${p.id}`));
+      info.appendChild(el('div', '', p.isDefault ? `${p.name} (Default)` : p.name));
+      const detailParts = [p.sourceLabel || (p.isSoftware ? 'OS Virtual Printer' : 'Hardware Printer')];
+      if (p.portUri) detailParts.push(`Port: ${p.portUri}`);
+      if (p.driver) detailParts.push(`Driver: ${p.driver}`);
+      info.appendChild(el('span', 'muted-meta', detailParts.join(' · ')));
       item.appendChild(info);
 
       const selectBtn = el('button', 'btn-primary-sm', 'Select');
@@ -1549,11 +1772,15 @@ document.getElementById('scanSystemPrintersBtn')?.addEventListener('click', asyn
         const nameInput = document.getElementById('addPrinterNameInput');
         const portInput = document.getElementById('addPrinterPortInput');
         if (nameInput) nameInput.value = p.name;
-        if (portInput) portInput.value = p.id;
+        if (portInput) portInput.value = p.portUri || p.id;
         listEl.classList.add('hidden');
       });
       item.appendChild(selectBtn);
       listEl.appendChild(item);
+    }
+
+    if (summaryText) {
+      listEl.appendChild(el('div', 'muted-meta', `Checks run — ${summaryText}`));
     }
   } catch (err) {
     listEl.innerHTML = '';

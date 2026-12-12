@@ -598,6 +598,58 @@
       </div>
     </div>
 
+    <!-- In-App Floating WhatsApp & Uploads Pop-up Widget -->
+    <div id="waFloatWidget" class="wa-float-widget hidden">
+      <div id="waMiniPopup" class="wa-mini-popup hidden" role="dialog" aria-label="WhatsApp and uploaded files">
+        <div class="wa-mini-head">
+          <div>
+            <div class="wa-mini-title">WhatsApp &amp; Uploads</div>
+            <div id="waMiniSub" class="wa-mini-sub">Click any file to view &amp; print inside Print Station</div>
+          </div>
+          <button type="button" id="closeWaMiniBtn" class="wa-mini-close" aria-label="Close pop-up">&times;</button>
+        </div>
+
+        <div class="wa-mini-tabs" role="tablist">
+          <button type="button" class="wa-mini-tab active" data-wa-tab="inbox" role="tab">Inbox</button>
+          <button type="button" class="wa-mini-tab" data-wa-tab="upload" role="tab">Drop / Paste</button>
+          <button type="button" class="wa-mini-tab" data-wa-tab="qr" role="tab">Shop QR</button>
+        </div>
+
+        <!-- Tab: Inbox -->
+        <div id="waTabInbox" class="wa-mini-body">
+          <div id="waMiniList" class="wa-mini-list"></div>
+        </div>
+
+        <!-- Tab: Drop / Paste -->
+        <div id="waTabUpload" class="wa-mini-body hidden">
+          <div id="waMiniDropZone" class="wa-mini-drop">
+            <div class="wa-mini-drop-icon">📥</div>
+            <div class="wa-mini-drop-title">Drop file here or click to browse</div>
+            <div class="wa-mini-drop-hint">Or copy an image from WhatsApp and press <kbd>Ctrl+V</kbd></div>
+            <button type="button" id="waMiniBrowseBtn" class="btn-primary-sm" style="margin-top:8px;">+ Choose File</button>
+          </div>
+        </div>
+
+        <!-- Tab: QR -->
+        <div id="waTabQr" class="wa-mini-body hidden">
+          <div class="wa-mini-qr-wrap">
+            <img id="waMiniQrImg" class="wa-mini-qr-img" alt="Shop WhatsApp QR Code" />
+            <div id="waMiniPhoneLabel" class="wa-phone-number tabular">+91 8074262945</div>
+            <div class="input-with-btn" style="width:100%;">
+              <input type="tel" id="waMiniPhoneInput" placeholder="Shop WhatsApp number" />
+              <button type="button" id="waMiniSavePhoneBtn" class="btn-outline-sm">Save</button>
+            </div>
+            <button type="button" id="waMiniOpenFullBtn" class="btn-outline-sm" style="width:100%;">Full Sync Instructions</button>
+          </div>
+        </div>
+      </div>
+
+      <button type="button" id="waFloatBtn" class="wa-float-btn" aria-label="Open WhatsApp and Uploads pop-up">
+        <span>📱 WhatsApp &amp; Uploads</span>
+        <span id="waFloatBadge" class="wa-float-badge hidden">0</span>
+      </button>
+    </div>
+
     <script src="/app.js"></script>
   </body>
 </html>

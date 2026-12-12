@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -48,6 +49,7 @@ const state = {
   activePipeline: null,
   recentActivity: [],
   lastPollAt: null,
+  lastPrinterScan: null,
   lastError: null,
 };
 
@@ -487,97 +489,567 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-async function detectPrinters() {
-  const detected = [
-    {
-      id: 'virtual',
-      name: 'Virtual Xerox Simulator (No Hardware Required)',
-      isDefault: true,
-      kind: 'virtual',
-    },
-    {
-      id: 'xerox_workcentre_5335',
-      name: 'Xerox WorkCentre 5335 (B&W High-Speed)',
-      isDefault: false,
-      kind: 'preset',
-    },
-    {
-      id: 'xerox_versalink_c405',
-      name: 'Xerox VersaLink C405 (Colour Office MFP)',
-      isDefault: false,
-      kind: 'preset',
-    },
-    {
-      id: 'hp_laserjet_m126nw',
-      name: 'HP LaserJet Pro M126nw (B&W)',
-      isDefault: false,
-      kind: 'preset',
-    },
-    {
-      id: 'epson_ecotank_l3210',
-      name: 'Epson EcoTank L3210 (Colour InkTank)',
-      isDefault: false,
-      kind: 'preset',
-    },
-    {
-      id: 'brother_dcp_t720dw',
-      name: 'Brother DCP-T720DW (Colour MFP)',
-      isDefault: false,
-      kind: 'preset',
-    },
+function getLocalIpv4Subnets() {
+  const subnets = [];
+  try {
+    const interfaces = os.networkInterfaces();
+    for (const entries of Object.values(interfaces)) {
+      if (!Array.isArray(entries)) continue;
+      for (const info of entries) {
+        if (!info || info.family !== 'IPv4' || info.internal) continue;
+        const parts = String(info.address || '').split('.');
+        if (parts.length !== 4) continue;
+        const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
+        // Skip link-local or cloud metadata subnets
+        if (prefix.startsWith('169.254.') || prefix.startsWith('127.')) continue;
+        if (!subnets.some((s) => s.prefix === prefix)) {
+          subnets.push({ prefix, selfIp: info.address });
+        }
+      }
+    }
+  } catch {
+    // ignore interface enumeration errors
+  }
+  return subnets.slice(0, 2); // Cap to first 2 active LAN subnets for fast scans
+}
+
+function checkTcpPort(host, port, timeoutMs = 220) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    try {
+      socket.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function probeLanPrinters() {
+  const subnets = getLocalIpv4Subnets();
+  const found = [];
+  if (subnets.length === 0) {
+    return { printers: [], subnetsChecked: 0 };
+  }
+
+  const PORTS = [
+    { port: 9100, proto: 'socket', label: 'RAW/JetDirect (9100)' },
+    { port: 631, proto: 'ipp', label: 'IPP/AirPrint (631)' },
+    { port: 515, proto: 'lpd', label: 'LPD (515)' },
   ];
 
-  for (const cp of state.customPrinters || []) {
-    if (!detected.some((p) => p.id === cp.id)) {
-      detected.push(cp);
+  // Probe hosts in small parallel batches so scans complete quickly
+  const targets = [];
+  for (const sub of subnets) {
+    for (let i = 1; i <= 254; i++) {
+      const ip = `${sub.prefix}.${i}`;
+      if (ip === sub.selfIp) continue;
+      targets.push(ip);
     }
   }
 
-  try {
-    if (process.platform === 'win32') {
+  const BATCH_SIZE = 48;
+  for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+    const batch = targets.slice(i, i + BATCH_SIZE);
+    const checks = batch.map(async (ip) => {
+      for (const p of PORTS) {
+        const open = await checkTcpPort(ip, p.port, 180);
+        if (open) {
+          found.push({
+            id: `${p.proto}://${ip}:${p.port}`,
+            name: `Network Printer (${ip})`,
+            driver: p.label,
+            portUri: `${p.proto}://${ip}:${p.port}`,
+            status: 'Online',
+            isDefault: false,
+            isSoftware: false,
+            sourceLabel: 'Network / LAN',
+            kind: 'os',
+          });
+          break;
+        }
+      }
+    });
+    await Promise.all(checks);
+  }
+
+  return { printers: found, subnetsChecked: subnets.length };
+}
+
+function addUniquePrinter(list, printer) {
+  const keyName = String(printer.name || '').trim().toLowerCase();
+  const keyId = String(printer.id || '').trim().toLowerCase();
+  const keyPort = String(printer.portUri || '').trim().toLowerCase();
+  const exists = list.some(
+    (p) =>
+      String(p.id || '').trim().toLowerCase() === keyId ||
+      (keyPort && String(p.portUri || '').trim().toLowerCase() === keyPort && String(p.name || '').trim().toLowerCase() === keyName),
+  );
+  if (!exists) {
+    list.push(printer);
+  }
+}
+
+async function scanSystemPrinters() {
+  const osPrinters = [];
+  const methodsTried = [];
+  const platform = process.platform;
+
+  if (platform === 'win32') {
+    // 1. PowerShell Get-Printer (primary)
+    try {
       const { stdout } = await execFileAsync(
         'powershell.exe',
         [
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          'Get-Printer | Select-Object -ExpandProperty Name',
+          'Get-Printer | Select-Object Name,DriverName,PortName,PrinterStatus,Default | ConvertTo-Json -Compress',
         ],
-        { shell: false, timeout: 4000 },
+        { shell: false, timeout: 6000 },
       );
-      for (const line of stdout.split(/\r?\n/)) {
-        const name = line.trim();
-        if (name && !detected.some((p) => p.id === name || p.name === name)) {
-          detected.push({ id: name, name, isDefault: false, kind: 'os' });
+      const raw = String(stdout || '').trim();
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.Name || '').trim();
+          if (!name) continue;
+          const isSoftware = /microsoft print to pdf|microsoft xps|onenote|fax|send to onenote/i.test(name);
+          addUniquePrinter(osPrinters, {
+            id: name,
+            name,
+            driver: String(item?.DriverName || '').trim(),
+            portUri: String(item?.PortName || '').trim(),
+            status: String(item?.PrinterStatus || '').trim(),
+            isDefault: Boolean(item?.Default),
+            isSoftware,
+            sourceLabel: 'Windows Spooler',
+            kind: 'os',
+          });
+          count++;
         }
       }
-    } else {
-      const { stdout } = await execFileAsync('lpstat', ['-p'], {
-        shell: false,
-        timeout: 4000,
-      });
-      for (const line of stdout.split(/\r?\n/)) {
-        const m = line.match(/^printer\s+(\S+)/i);
-        if (m && m[1] && !detected.some((p) => p.id === m[1])) {
-          detected.push({ id: m[1], name: m[1], isDefault: false, kind: 'os' });
+      methodsTried.push({ name: 'PowerShell Get-Printer', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'PowerShell Get-Printer', status: 'unavailable', count: 0 });
+    }
+
+    // 2. PowerShell CIM Win32_Printer (fallback)
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-CimInstance Win32_Printer | Select-Object Name,DriverName,PortName,Default,WorkOffline | ConvertTo-Json -Compress',
+        ],
+        { shell: false, timeout: 6000 },
+      );
+      const raw = String(stdout || '').trim();
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.Name || '').trim();
+          if (!name) continue;
+          const isSoftware = /microsoft print to pdf|microsoft xps|onenote|fax|send to onenote/i.test(name);
+          addUniquePrinter(osPrinters, {
+            id: name,
+            name,
+            driver: String(item?.DriverName || '').trim(),
+            portUri: String(item?.PortName || '').trim(),
+            status: item?.WorkOffline ? 'Offline' : 'Ready',
+            isDefault: Boolean(item?.Default),
+            isSoftware,
+            sourceLabel: 'Windows WMI/CIM',
+            kind: 'os',
+          });
+          count++;
         }
+      }
+      methodsTried.push({ name: 'CIM Win32_Printer', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'CIM Win32_Printer', status: 'unavailable', count: 0 });
+    }
+
+    // 3. Legacy WMIC fallback
+    if (osPrinters.length === 0) {
+      try {
+        const { stdout } = await execFileAsync(
+          'wmic',
+          ['printer', 'get', 'Name,PortName,Default', '/format:csv'],
+          { shell: false, timeout: 5000 },
+        );
+        const lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        let count = 0;
+        for (const line of lines.slice(1)) {
+          const parts = line.split(',');
+          if (parts.length < 4) continue;
+          const isDefault = String(parts[1] || '').toLowerCase() === 'true';
+          const name = String(parts[2] || '').trim();
+          const portUri = String(parts[3] || '').trim();
+          if (!name) continue;
+          const isSoftware = /microsoft print to pdf|microsoft xps|onenote|fax|send to onenote/i.test(name);
+          addUniquePrinter(osPrinters, {
+            id: name,
+            name,
+            driver: '',
+            portUri,
+            status: '',
+            isDefault,
+            isSoftware,
+            sourceLabel: 'Windows WMIC',
+            kind: 'os',
+          });
+          count++;
+        }
+        methodsTried.push({ name: 'Windows WMIC', status: count > 0 ? 'found' : 'none', count });
+      } catch {
+        methodsTried.push({ name: 'Windows WMIC', status: 'unavailable', count: 0 });
       }
     }
-  } catch {
-    // OS printer enumeration unavailable; keeping presets & custom printers
+
+    // 4. Plugged-in USB PnP printer devices (even before driver/queue setup)
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-PnpDevice -Class Printer -Status OK | Select-Object FriendlyName,InstanceId | ConvertTo-Json -Compress',
+        ],
+        { shell: false, timeout: 5000 },
+      );
+      const raw = String(stdout || '').trim();
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.FriendlyName || '').trim();
+          if (!name) continue;
+          addUniquePrinter(osPrinters, {
+            id: name,
+            name,
+            driver: 'PnP USB Device',
+            portUri: String(item?.InstanceId || '').trim(),
+            status: 'Connected',
+            isDefault: false,
+            isSoftware: false,
+            sourceLabel: 'USB PnP Device',
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'USB PnP Devices', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'USB PnP Devices', status: 'unavailable', count: 0 });
+    }
+  } else {
+    // 1. CUPS lpstat (Linux / macOS)
+    try {
+      const { stdout } = await execFileAsync('lpstat', ['-p', '-d', '-v'], {
+        shell: false,
+        timeout: 5000,
+      });
+      const text = String(stdout || '');
+      let defaultName = '';
+      const deviceMap = new Map();
+      let count = 0;
+
+      for (const line of text.split(/\r?\n/)) {
+        const defMatch = line.match(/^system default destination:\s*(.+)$/i);
+        if (defMatch && defMatch[1]) {
+          defaultName = defMatch[1].trim();
+        }
+        const devMatch = line.match(/^device for\s+(\S+):\s*(.+)$/i);
+        if (devMatch && devMatch[1]) {
+          deviceMap.set(devMatch[1].trim(), String(devMatch[2] || '').trim());
+        }
+      }
+
+      for (const line of text.split(/\r?\n/)) {
+        const m = line.match(/^printer\s+(\S+)\s*(.*)$/i);
+        if (m && m[1]) {
+          const id = m[1].trim();
+          addUniquePrinter(osPrinters, {
+            id,
+            name: id,
+            driver: '',
+            portUri: deviceMap.get(id) || '',
+            status: String(m[2] || '').trim(),
+            isDefault: id === defaultName,
+            isSoftware: false,
+            sourceLabel: 'CUPS Queue',
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'CUPS (lpstat)', status: count > 0 ? 'found' : 'none', count });
+    } catch (err) {
+      const stderr = String(err?.stderr || '').trim();
+      const isNoDest = err?.code !== 'ENOENT' && /no destinations added/i.test(stderr);
+      methodsTried.push({
+        name: 'CUPS (lpstat)',
+        status: isNoDest ? 'none' : 'unavailable',
+        count: 0,
+      });
+    }
+
+    // 2. CUPS lpinfo -v (discovers connected USB/network printers before queue creation)
+    try {
+      const { stdout } = await execFileAsync('lpinfo', ['-v'], {
+        shell: false,
+        timeout: 4500,
+      });
+      let count = 0;
+      for (const line of String(stdout || '').split(/\r?\n/)) {
+        const m = line.match(/^(direct|network)\s+(\S+)/i);
+        if (!m || !m[2]) continue;
+        const uri = m[2].trim();
+        if (!/^(usb|ipp|ipps|socket|lpd|smb|dnssd|parallel):\/\//i.test(uri)) continue;
+        const label = uri.startsWith('usb://') ? 'USB Printer' : 'CUPS Network Device';
+        const friendly = uri.replace(/^[a-z]+:\/\//i, '').replace(/[?].*$/, '').replace(/\//g, ' ').trim();
+        addUniquePrinter(osPrinters, {
+          id: uri,
+          name: friendly || uri,
+          driver: '',
+          portUri: uri,
+          status: 'Detected',
+          isDefault: false,
+          isSoftware: false,
+          sourceLabel: label,
+          kind: 'os',
+        });
+        count++;
+      }
+      methodsTried.push({ name: 'CUPS (lpinfo -v)', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'CUPS (lpinfo -v)', status: 'unavailable', count: 0 });
+    }
+
+    // 3. mDNS / AirPrint (ippfind)
+    try {
+      const { stdout } = await execFileAsync('ippfind', [], {
+        shell: false,
+        timeout: 3500,
+      });
+      let count = 0;
+      for (const line of String(stdout || '').split(/\r?\n/)) {
+        const uri = line.trim();
+        if (!/^ipps?:\/\//i.test(uri)) continue;
+        const host = uri.replace(/^ipps?:\/\//i, '').split(/[/:]/)[0] || uri;
+        addUniquePrinter(osPrinters, {
+          id: uri,
+          name: `AirPrint / IPP (${host})`,
+          driver: 'mDNS / IPP',
+          portUri: uri,
+          status: 'Online',
+          isDefault: false,
+          isSoftware: false,
+          sourceLabel: 'mDNS / AirPrint',
+          kind: 'os',
+        });
+        count++;
+      }
+      methodsTried.push({ name: 'AirPrint / IPP (ippfind)', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'AirPrint / IPP (ippfind)', status: 'unavailable', count: 0 });
+    }
+
+    // 4. macOS system_profiler fallback
+    if (platform === 'darwin') {
+      try {
+        const { stdout } = await execFileAsync('system_profiler', ['SPPrintersDataType', '-json'], {
+          shell: false,
+          timeout: 5000,
+        });
+        const parsed = JSON.parse(String(stdout || '{}'));
+        const items = Array.isArray(parsed?.SPPrintersDataType) ? parsed.SPPrintersDataType : [];
+        let count = 0;
+        for (const item of items) {
+          const name = String(item?._name || '').trim();
+          if (!name || name === 'No printers were found.') continue;
+          addUniquePrinter(osPrinters, {
+            id: name,
+            name,
+            driver: String(item?.driverversion || '').trim(),
+            portUri: String(item?.uri || '').trim(),
+            status: String(item?.status || '').trim(),
+            isDefault: String(item?.default || '').toLowerCase() === 'yes',
+            isSoftware: false,
+            sourceLabel: 'macOS Printer',
+            kind: 'os',
+          });
+          count++;
+        }
+        methodsTried.push({ name: 'macOS system_profiler', status: count > 0 ? 'found' : 'none', count });
+      } catch {
+        methodsTried.push({ name: 'macOS system_profiler', status: 'unavailable', count: 0 });
+      }
+    }
+
+    // 5. Linux USB printer device nodes (/dev/usb/lp*, /dev/lp*)
+    if (platform === 'linux') {
+      let devCount = 0;
+      for (const dir of ['/dev/usb', '/dev']) {
+        try {
+          const entries = await fsp.readdir(dir);
+          for (const entry of entries) {
+            if (!/^lp\d+$/i.test(entry)) continue;
+            const fullPath = path.join(dir, entry);
+            addUniquePrinter(osPrinters, {
+              id: fullPath,
+              name: `Direct USB/Parallel Printer (${fullPath})`,
+              driver: 'Direct Device Node',
+              portUri: fullPath,
+              status: 'Connected',
+              isDefault: false,
+              isSoftware: false,
+              sourceLabel: 'USB Device Node',
+              kind: 'os',
+            });
+            devCount++;
+          }
+        } catch {
+          // directory does not exist
+        }
+      }
+      methodsTried.push({ name: 'USB Nodes (/dev/usb/lp*)', status: devCount > 0 ? 'found' : 'none', count: devCount });
+
+      // 6. Linux lsusb printer detection
+      try {
+        const { stdout } = await execFileAsync('lsusb', [], {
+          shell: false,
+          timeout: 3000,
+        });
+        let usbCount = 0;
+        const printerRegex = /\b(printer|xerox|epson|canon|hewlett-packard|hp inc|brother|ricoh|kyocera|pantum|konica|lexmark|samsung.*ml|scx)\b/i;
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          if (!printerRegex.test(line)) continue;
+          const desc = line.replace(/^Bus\s+\d+\s+Device\s+\d+:\s+ID\s+\S+\s*/i, '').trim();
+          const usbIdMatch = line.match(/ID\s+([0-9a-f:]+)/i);
+          const id = usbIdMatch ? `usb:${usbIdMatch[1]}` : desc;
+          addUniquePrinter(osPrinters, {
+            id,
+            name: desc || 'USB Printer Device',
+            driver: 'USB Hardware',
+            portUri: id,
+            status: 'Plugged In',
+            isDefault: false,
+            isSoftware: false,
+            sourceLabel: 'USB Bus (lsusb)',
+            kind: 'os',
+          });
+          usbCount++;
+        }
+        methodsTried.push({ name: 'USB Bus (lsusb)', status: usbCount > 0 ? 'found' : 'none', count: usbCount });
+      } catch {
+        methodsTried.push({ name: 'USB Bus (lsusb)', status: 'unavailable', count: 0 });
+      }
+    }
   }
 
+  // 7. Cross-platform fast LAN TCP probe (9100 JetDirect, 631 IPP, 515 LPD)
+  try {
+    const lan = await probeLanPrinters();
+    for (const p of lan.printers) {
+      addUniquePrinter(osPrinters, p);
+    }
+    methodsTried.push({
+      name: 'LAN Scan (9100/631/515)',
+      status: lan.printers.length > 0 ? 'found' : lan.subnetsChecked === 0 ? 'none' : 'none',
+      count: lan.printers.length,
+      detail: lan.subnetsChecked === 0 ? 'no LAN subnet' : `${lan.subnetsChecked} subnet(s)`,
+    });
+  } catch {
+    methodsTried.push({ name: 'LAN Scan (9100/631/515)', status: 'unavailable', count: 0 });
+  }
+
+  const anySpoolerAvailable = methodsTried.some((m) => m.status !== 'unavailable');
+  const status = osPrinters.length > 0 ? 'ok' : anySpoolerAvailable ? 'none_found' : 'spooler_unavailable';
+  const message =
+    osPrinters.length > 0
+      ? `Found ${osPrinters.length} printer(s) across system and network checks.`
+      : status === 'spooler_unavailable'
+        ? 'No system print spooler is available on the host running this server. If you are viewing this app in a cloud browser, it cannot detect USB printers on your laptop — run Print Station locally on your shop PC to auto-detect hardware.'
+        : 'No connected hardware or network printers were detected on this machine.';
+
+  return {
+    printers: osPrinters,
+    platform,
+    method: methodsTried.filter((m) => m.status === 'found').map((m) => m.name).join(', ') || 'multi',
+    methodsTried,
+    status,
+    message,
+  };
+}
+
+async function detectPrinters() {
+  const scan = await scanSystemPrinters();
+  const detected = [];
+
+  // Add real OS-detected printers first
+  for (const p of scan.printers) {
+    if (!detected.some((item) => item.id === p.id)) {
+      detected.push(p);
+    }
+  }
+
+  // Add user-configured manual/network printers
+  for (const cp of state.customPrinters || []) {
+    if (!detected.some((item) => item.id === cp.id)) {
+      detected.push(cp);
+    }
+  }
+
+  // Always keep Virtual Simulator available for dry-run testing (clearly labeled)
+  detected.push({
+    id: 'virtual',
+    name: 'Virtual Xerox Simulator (No Hardware Required)',
+    isDefault: scan.printers.length === 0,
+    kind: 'virtual',
+  });
+
   state.printers = detected;
+  state.lastPrinterScan = {
+    platform: scan.platform,
+    method: scan.method,
+    methodsTried: scan.methodsTried,
+    status: scan.status,
+    message: scan.message,
+    osCount: scan.printers.length,
+    checkedAt: new Date().toISOString(),
+  };
+
+  const firstReal = scan.printers.find((p) => p.isDefault && !p.isSoftware) || scan.printers.find((p) => !p.isSoftware) || scan.printers[0];
+  const fallbackId = firstReal ? firstReal.id : 'virtual';
+
   if (!detected.some((p) => p.id === state.selectedPrinter)) {
-    state.selectedPrinter = 'virtual';
+    state.selectedPrinter = fallbackId;
   }
   if (!state.selectedPrinterBw || !detected.some((p) => p.id === state.selectedPrinterBw)) {
-    const bwPreset = detected.find((p) => p.id === 'xerox_workcentre_5335' || p.id === 'hp_laserjet_m126nw') || detected[0];
-    state.selectedPrinterBw = bwPreset.id;
+    state.selectedPrinterBw = fallbackId;
   }
   if (!state.selectedPrinterColor || !detected.some((p) => p.id === state.selectedPrinterColor)) {
-    const colorPreset = detected.find((p) => p.id === 'xerox_versalink_c405' || p.id === 'epson_ecotank_l3210') || detected[0];
-    state.selectedPrinterColor = colorPreset.id;
+    state.selectedPrinterColor = fallbackId;
   }
   return detected;
 }
@@ -1161,6 +1633,7 @@ async function handleApiRequest(req, res, pathname) {
       selectedPrinterBw: state.selectedPrinterBw,
       selectedPrinterColor: state.selectedPrinterColor,
       printers: state.printers,
+      lastPrinterScan: state.lastPrinterScan,
       jobs: attachPrinterRouting(allJobs),
       activePipeline: state.activePipeline,
       recentActivity: state.recentActivity,
@@ -1312,8 +1785,17 @@ async function handleApiRequest(req, res, pathname) {
   }
 
   if (req.method === 'POST' && pathname === '/api/printers/scan') {
-    const printers = await detectPrinters();
-    sendJson(res, 200, { ok: true, printers });
+    const scan = await scanSystemPrinters();
+    state.lastPrinterScan = {
+      platform: scan.platform,
+      method: scan.method,
+      methodsTried: scan.methodsTried,
+      status: scan.status,
+      message: scan.message,
+      osCount: scan.printers.length,
+      checkedAt: new Date().toISOString(),
+    };
+    sendJson(res, 200, { ok: true, ...scan });
     return;
   }
 

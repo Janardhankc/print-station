@@ -559,6 +559,12 @@
         </div>
 
         <form id="printerForm" class="upload-form">
+          <div class="scan-printers-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 2px;">
+            <span class="muted-meta" style="font-weight:700;">Discovered System Printers:</span>
+            <button type="button" id="scanSystemPrintersBtn" class="btn-outline-sm">🔍 Scan System Printers</button>
+          </div>
+          <div id="scannedPrintersList" class="scanned-printers-list hidden" style="margin-bottom: 6px;"></div>
+
           <label class="field">
             <span>Quick Presets (Xerox / Laser / InkTank)</span>
             <select id="printerPresetSelect" class="select-field">

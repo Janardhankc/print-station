@@ -1508,9 +1508,61 @@ function closePrinterModal() {
   document.getElementById('printerModal')?.classList.add('hidden');
 }
 
-document.getElementById('openAddPrinterModalBtn')?.addEventListener('click', openPrinterModal);
+document.getElementById('openAddPrinterModalBtn')?.addEventListener('click', () => {
+  openPrinterModal();
+  document.getElementById('scannedPrintersList')?.classList.add('hidden');
+  document.getElementById('scannedPrintersList').innerHTML = '';
+});
 document.getElementById('closePrinterModalBtn')?.addEventListener('click', closePrinterModal);
 document.getElementById('cancelPrinterModalBtn')?.addEventListener('click', closePrinterModal);
+
+document.getElementById('scanSystemPrintersBtn')?.addEventListener('click', async () => {
+  const scanBtn = document.getElementById('scanSystemPrintersBtn');
+  const listEl = document.getElementById('scannedPrintersList');
+  if (!scanBtn || !listEl) return;
+
+  scanBtn.disabled = true;
+  scanBtn.textContent = 'Scanning...';
+  listEl.classList.remove('hidden');
+  listEl.innerHTML = '';
+  listEl.appendChild(el('div', 'muted-meta', 'Querying system spooler & connected printers...'));
+
+  try {
+    const data = await apiJson('/api/printers/scan', { method: 'POST' });
+    listEl.innerHTML = '';
+    const printers = data.printers || [];
+    if (printers.length === 0) {
+      listEl.appendChild(el('div', 'muted-meta', 'No printers detected on this system.'));
+      return;
+    }
+
+    for (const p of printers) {
+      const item = el('div', 'scanned-printer-item');
+      const info = el('div');
+      info.appendChild(el('div', '', p.name));
+      info.appendChild(el('span', 'muted-meta', `Kind: ${p.kind || 'os'} · ID: ${p.id}`));
+      item.appendChild(info);
+
+      const selectBtn = el('button', 'btn-primary-sm', 'Select');
+      selectBtn.type = 'button';
+      selectBtn.addEventListener('click', () => {
+        const nameInput = document.getElementById('addPrinterNameInput');
+        const portInput = document.getElementById('addPrinterPortInput');
+        if (nameInput) nameInput.value = p.name;
+        if (portInput) portInput.value = p.id;
+        listEl.classList.add('hidden');
+      });
+      item.appendChild(selectBtn);
+      listEl.appendChild(item);
+    }
+  } catch (err) {
+    listEl.innerHTML = '';
+    listEl.appendChild(el('div', 'alert-error', err instanceof Error ? err.message : 'Scan failed'));
+  } finally {
+    scanBtn.disabled = false;
+    scanBtn.textContent = '🔍 Scan System Printers';
+  }
+});
 
 document.getElementById('printerPresetSelect')?.addEventListener('change', (e) => {
   const val = e.target.value;

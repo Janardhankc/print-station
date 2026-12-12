@@ -1311,6 +1311,12 @@ async function handleApiRequest(req, res, pathname) {
     return;
   }
 
+  if (req.method === 'POST' && pathname === '/api/printers/scan') {
+    const printers = await detectPrinters();
+    sendJson(res, 200, { ok: true, printers });
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/printers/add') {
     const body = await readJsonBody(req).catch(() => ({}));
     const name = String(body.name || '').trim();

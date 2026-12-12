@@ -1480,6 +1480,61 @@ window.addEventListener('paste', async (e) => {
   }
 });
 
+// Add Network Printer Modal Wiring
+const addPrinterModal = document.getElementById('addPrinterModal');
+const openAddToolbarBtn = document.getElementById('openAddPrinterToolbarBtn');
+const openAddTabBtn = document.getElementById('openAddPrinterTabBtn');
+const closeAddBtn = document.getElementById('closeAddPrinterBtn');
+const cancelAddBtn = document.getElementById('cancelAddPrinterBtn');
+const addPrinterForm = document.getElementById('addPrinterForm');
+
+function openAddPrinterModal() {
+  document.getElementById('addPrinterError')?.classList.add('hidden');
+  addPrinterModal?.classList.remove('hidden');
+}
+
+function closeAddPrinterModal() {
+  addPrinterModal?.classList.add('hidden');
+}
+
+openAddToolbarBtn?.addEventListener('click', openAddPrinterModal);
+openAddTabBtn?.addEventListener('click', openAddPrinterModal);
+closeAddBtn?.addEventListener('click', closeAddPrinterModal);
+cancelAddBtn?.addEventListener('click', closeAddPrinterModal);
+
+addPrinterForm?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errBox = document.getElementById('addPrinterError');
+  const saveBtn = document.getElementById('savePrinterBtn');
+  errBox?.classList.add('hidden');
+
+  const ipOrUri = document.getElementById('printerIpInput')?.value?.trim();
+  const displayName = document.getElementById('printerNameInput')?.value?.trim();
+  const targetType = document.getElementById('printerTargetTypeSelect')?.value || 'both';
+
+  if (!ipOrUri) return;
+
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Testing & Connecting...';
+
+  try {
+    await apiJson('/api/printers/add', {
+      method: 'POST',
+      body: JSON.stringify({ ipOrUri, displayName, targetType }),
+    });
+    closeAddPrinterModal();
+    await refreshState();
+  } catch (err) {
+    if (errBox) {
+      errBox.textContent = err instanceof Error ? err.message : 'Could not add printer';
+      errBox.classList.remove('hidden');
+    }
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Add & Connect Printer';
+  }
+});
+
 void refreshState();
 setInterval(() => {
   if (ui.lastState?.connected) {

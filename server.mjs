@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -13,6 +14,7 @@ const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const SPOOL_DIR = path.resolve(os.tmpdir(), 'chittidukan-print-spool');
 const UPLOADS_DIR = path.resolve(SPOOL_DIR, 'uploads');
 const LOCAL_JOBS_FILE = path.resolve(SPOOL_DIR, 'local-jobs.json');
+const CUSTOM_PRINTERS_FILE = path.resolve(SPOOL_DIR, 'custom-printers.json');
 
 const PORT = Number(process.env.PORT || 4321);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -469,6 +471,15 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+async function loadCustomPrinters() {
+  try {
+    const raw = await fsp.readFile(CUSTOM_PRINTERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+  } catch {}
+  return [];
+}
+
 async function detectPrinters() {
   const detected = [
     {
@@ -478,6 +489,13 @@ async function detectPrinters() {
       kind: 'virtual',
     },
   ];
+
+  const customPrinters = await loadCustomPrinters();
+  for (const cp of customPrinters) {
+    if (cp && cp.id && !detected.some((p) => p.id === cp.id)) {
+      detected.push(cp);
+    }
+  }
 
   try {
     if (process.platform === 'win32') {
@@ -493,7 +511,7 @@ async function detectPrinters() {
       );
       for (const line of stdout.split(/\r?\n/)) {
         const name = line.trim();
-        if (name) {
+        if (name && !detected.some((p) => p.id === name)) {
           detected.push({ id: name, name, isDefault: false, kind: 'os' });
         }
       }
@@ -504,13 +522,35 @@ async function detectPrinters() {
       });
       for (const line of stdout.split(/\r?\n/)) {
         const m = line.match(/^printer\s+(\S+)/i);
-        if (m && m[1]) {
+        if (m && m[1] && !detected.some((p) => p.id === m[1])) {
           detected.push({ id: m[1], name: m[1], isDefault: false, kind: 'os' });
         }
       }
+
+      try {
+        const { stdout: ippOut } = await execFileAsync('ippfind', [], { shell: false, timeout: 2500 });
+        for (const line of ippOut.split(/\r?\n/)) {
+          const uri = line.trim();
+          if (uri && uri.startsWith('ipp')) {
+            const m = uri.match(/\/\/([^/:]+)/);
+            const host = m ? m[1] : uri;
+            const id = `ipp_${host.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+            if (!detected.some((p) => p.id === id || p.deviceUri === uri)) {
+              detected.push({
+                id,
+                name: `Network IPP Printer (${host})`,
+                isDefault: false,
+                kind: 'network',
+                deviceUri: uri,
+                hostIp: host,
+              });
+            }
+          }
+        }
+      } catch {}
     }
   } catch {
-    // CUPS / PowerShell printer enumeration unavailable; keep Virtual Simulator
+    // CUPS / PowerShell printer enumeration unavailable; keep Virtual Simulator & Custom Printers
   }
 
   state.printers = detected;
@@ -621,6 +661,38 @@ async function spoolFileToPrinter(filePath, job, overridePrinterId) {
       printer: route.printerName,
       colorMode: route.colorMode,
     };
+  }
+
+  const pObj = state.printers.find((p) => p.id === printerId);
+  const hostIp = pObj?.hostIp || (printerId.startsWith('net_') ? printerId.replace(/^net_/, '').replace(/_/g, '.') : (/^(\d{1,3}\.){3}\d{1,3}$/.test(printerId) ? printerId : null));
+
+  if (hostIp) {
+    try {
+      const fileBuf = await fsp.readFile(filePath);
+      const port = Number(pObj?.port) || 9100;
+      await new Promise((resolve, reject) => {
+        const client = net.createConnection({ host: hostIp, port, timeout: 8000 }, () => {
+          for (let i = 0; i < copies; i++) {
+            client.write(fileBuf);
+          }
+          client.end();
+          resolve();
+        });
+        client.on('error', reject);
+        client.on('timeout', () => {
+          client.destroy();
+          reject(new Error(`Connection to network printer ${hostIp}:${port} timed out`));
+        });
+      });
+      return {
+        driver: 'raw-socket',
+        detail: `Sent ${copies} copy/copies directly to Network Printer ${hostIp}:${port}`,
+        printer: route.printerName,
+        colorMode: route.colorMode,
+      };
+    } catch (netErr) {
+      console.warn(`Direct socket printing to ${hostIp} failed, falling back to CUPS/win32:`, netErr.message);
+    }
   }
 
   if (process.platform === 'win32') {
@@ -1295,6 +1367,93 @@ async function handleApiRequest(req, res, pathname) {
     } finally {
       await fsp.unlink(targetPath).catch(() => {});
     }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/printers/add') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const inputStr = String(body.ipOrUri || body.name || body.printer || '').trim();
+    if (!inputStr) {
+      sendJson(res, 400, { error: 'Printer IP address, hostname, or name is required' });
+      return;
+    }
+
+    const cleanInput = inputStr.replace(/["'`$]/g, '');
+    let printerId = cleanInput;
+    let printerName = body.displayName ? String(body.displayName).trim() : cleanInput;
+    let deviceUri = '';
+    let hostIp = '';
+
+    const isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(cleanInput);
+    if (isIp) {
+      hostIp = cleanInput;
+      const port = Number(body.port) || 9100;
+      deviceUri = `socket://${cleanInput}:${port}`;
+      printerId = `net_${cleanInput.replace(/\./g, '_')}`;
+      if (!body.displayName) printerName = `Network Printer (${cleanInput}:${port})`;
+    } else if (cleanInput.includes('://')) {
+      deviceUri = cleanInput;
+      const m = cleanInput.match(/\/\/([^/:]+)/);
+      if (m) hostIp = m[1];
+      printerId = `net_${cleanInput.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    }
+
+    if (deviceUri && process.platform !== 'win32') {
+      try {
+        const safeQueueName = printerId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        await execFileAsync('lpadmin', [
+          '-p', safeQueueName,
+          '-E',
+          '-v', deviceUri,
+          '-m', 'everywhere',
+        ], { shell: false, timeout: 5000 }).catch(() => {
+          return execFileAsync('lpadmin', [
+            '-p', safeQueueName,
+            '-E',
+            '-v', deviceUri,
+            '-m', 'raw',
+          ], { shell: false, timeout: 5000 });
+        });
+        printerId = safeQueueName;
+      } catch (err) {
+        console.warn('lpadmin registration warning:', err.message);
+      }
+    }
+
+    const newPrinter = {
+      id: printerId,
+      name: printerName,
+      isDefault: false,
+      kind: isIp || deviceUri ? 'network' : 'custom',
+      deviceUri: deviceUri || undefined,
+      hostIp: hostIp || undefined,
+    };
+
+    if (!state.printers.some((p) => p.id === printerId)) {
+      state.printers.push(newPrinter);
+    }
+
+    try {
+      const customPrinters = state.printers.filter((p) => p.kind === 'network' || p.kind === 'custom');
+      await fsp.writeFile(CUSTOM_PRINTERS_FILE, JSON.stringify(customPrinters, null, 2), 'utf8');
+    } catch (e) {
+      console.warn('Could not save custom printer:', e.message);
+    }
+
+    const targetType = String(body.targetType || 'both').toLowerCase();
+    if (targetType === 'bw' || targetType === 'both') state.selectedPrinterBw = printerId;
+    if (targetType === 'color' || targetType === 'both') state.selectedPrinterColor = printerId;
+    state.selectedPrinter = printerId;
+
+    pushActivity('info', 'PRINTER', `Added Printer: ${printerName}`);
+
+    sendJson(res, 200, {
+      ok: true,
+      printer: newPrinter,
+      printers: state.printers,
+      selectedPrinterBw: state.selectedPrinterBw,
+      selectedPrinterColor: state.selectedPrinterColor,
+    });
     return;
   }
 

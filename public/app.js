@@ -1342,6 +1342,25 @@ function updateWhatsAppDisplay(rawPhone) {
   if (miniPhoneLabel) miniPhoneLabel.textContent = displayPhone || 'No number set';
   const miniPhoneInput = document.getElementById('waMiniPhoneInput');
   if (miniPhoneInput && document.activeElement !== miniPhoneInput) miniPhoneInput.value = cleanPhone;
+
+  const webhookUrl = `${window.location.origin}/api/whatsapp/webhook`;
+  const webhookInput = document.getElementById('waWebhookUrlInput');
+  if (webhookInput) webhookInput.value = webhookUrl;
+
+  const statusBox = document.getElementById('waWebhookStatusBox');
+  const wh = ui.lastState?.whatsappWebhook;
+  if (statusBox && wh) {
+    if (wh.configured) {
+      statusBox.textContent = 'Ready: WHATSAPP_VERIFY_TOKEN and WHATSAPP_ACCESS_TOKEN are configured on the server.';
+      statusBox.style.color = '#15803d';
+    } else {
+      const missing = [];
+      if (!wh.verifyTokenSet) missing.push('WHATSAPP_VERIFY_TOKEN');
+      if (!wh.accessTokenSet) missing.push('WHATSAPP_ACCESS_TOKEN');
+      statusBox.textContent = `Setup required: Set ${missing.join(' and ')} in your server environment to enable automatic media downloads.`;
+      statusBox.style.color = '#92400e';
+    }
+  }
 }
 
 function openWhatsappModal() {
@@ -1524,6 +1543,34 @@ document.getElementById('waMiniSavePhoneBtn')?.addEventListener('click', async (
   } catch (err) {
     console.error('Failed to update WhatsApp number:', err);
   }
+});
+
+async function copyWebhookUrl(btnEl) {
+  const webhookUrl = `${window.location.origin}/api/whatsapp/webhook`;
+  try {
+    await navigator.clipboard.writeText(webhookUrl);
+    if (btnEl) {
+      const prev = btnEl.textContent;
+      btnEl.textContent = 'Copied!';
+      setTimeout(() => {
+        btnEl.textContent = prev;
+      }, 1600);
+    }
+  } catch {
+    const input = document.getElementById('waWebhookUrlInput');
+    if (input) {
+      input.select();
+      document.execCommand?.('copy');
+    }
+  }
+}
+
+document.getElementById('copyWaWebhookBtn')?.addEventListener('click', (e) => {
+  void copyWebhookUrl(e.currentTarget);
+});
+
+document.getElementById('waMiniCopyWebhookBtn')?.addEventListener('click', (e) => {
+  void copyWebhookUrl(e.currentTarget);
 });
 
 document.getElementById('waMiniOpenFullBtn')?.addEventListener('click', () => {

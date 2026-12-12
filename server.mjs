@@ -1634,6 +1634,14 @@ async function handleApiRequest(req, res, pathname) {
       selectedPrinterColor: state.selectedPrinterColor,
       printers: state.printers,
       lastPrinterScan: state.lastPrinterScan,
+      whatsappWebhook: {
+        configured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN && process.env.WHATSAPP_ACCESS_TOKEN),
+        verifyTokenSet: Boolean(process.env.WHATSAPP_VERIFY_TOKEN),
+        accessTokenSet: Boolean(process.env.WHATSAPP_ACCESS_TOKEN),
+        autoPrint: String(process.env.WHATSAPP_AUTO_PRINT || '').toLowerCase() === 'true',
+        webhookPath: '/api/whatsapp/webhook',
+        incomingPath: '/api/whatsapp/incoming',
+      },
       jobs: attachPrinterRouting(allJobs),
       activePipeline: state.activePipeline,
       recentActivity: state.recentActivity,
@@ -1645,9 +1653,197 @@ async function handleApiRequest(req, res, pathname) {
 
   if (req.method === 'GET' && pathname === '/api/whatsapp/webhook') {
     const parsed = new URL(req.url, `http://${HOST}:${PORT}`);
-    const challenge = parsed.searchParams.get('hub.challenge') || 'ok';
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end(challenge);
+    const mode = parsed.searchParams.get('hub.mode');
+    const token = parsed.searchParams.get('hub.verify_token');
+    const challenge = parsed.searchParams.get('hub.challenge');
+    const expectedToken = String(process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
+
+    if (mode === 'subscribe') {
+      if (!expectedToken) {
+        sendJson(res, 503, { error: 'WHATSAPP_VERIFY_TOKEN is not configured on this server.' });
+        return;
+      }
+      if (token !== expectedToken) {
+        sendJson(res, 403, { error: 'Invalid webhook verify token.' });
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(challenge || '');
+      return;
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      webhook: 'whatsapp-business-cloud-api',
+      configured: Boolean(expectedToken && process.env.WHATSAPP_ACCESS_TOKEN),
+      verifyTokenSet: Boolean(expectedToken),
+      accessTokenSet: Boolean(process.env.WHATSAPP_ACCESS_TOKEN),
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/whatsapp/webhook') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const accessToken = String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+    const graphVersion = String(process.env.WHATSAPP_GRAPH_VERSION || 'v21.0').trim();
+    const autoPrintEnabled =
+      String(process.env.WHATSAPP_AUTO_PRINT || '').toLowerCase() === 'true' && state.mode === 'automate';
+
+    const created = [];
+    const skipped = [];
+    const entries = Array.isArray(body?.entry) ? body.entry : [];
+
+    for (const entry of entries) {
+      const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const value = change?.value || {};
+        const contacts = Array.isArray(value?.contacts) ? value.contacts : [];
+        const contactMap = new Map();
+        for (const c of contacts) {
+          if (c?.wa_id) {
+            contactMap.set(String(c.wa_id), String(c?.profile?.name || '').trim());
+          }
+        }
+
+        const messages = Array.isArray(value?.messages) ? value.messages : [];
+        for (const msg of messages) {
+          const msgId = String(msg?.id || '').trim();
+          const msgType = String(msg?.type || '').toLowerCase();
+          if (msgType !== 'image' && msgType !== 'document') {
+            skipped.push({ id: msgId, reason: `ignored_type:${msgType}` });
+            continue;
+          }
+
+          if (msgId && state.localJobs.some((j) => j.whatsapp_message_id === msgId)) {
+            skipped.push({ id: msgId, reason: 'duplicate' });
+            continue;
+          }
+
+          const mediaObj = msgType === 'image' ? msg.image : msg.document;
+          const mediaId = String(mediaObj?.id || '').trim();
+          if (!mediaId) {
+            skipped.push({ id: msgId, reason: 'missing_media_id' });
+            continue;
+          }
+
+          if (!accessToken) {
+            pushActivity('error', 'WHATSAPP', 'Incoming WhatsApp file received, but WHATSAPP_ACCESS_TOKEN is not set on server.');
+            skipped.push({ id: msgId, reason: 'access_token_missing' });
+            continue;
+          }
+
+          try {
+            const metaRes = await fetch(`https://graph.facebook.com/${encodeURIComponent(graphVersion)}/${encodeURIComponent(mediaId)}`, {
+              headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            if (!metaRes.ok) {
+              throw new Error(`Meta Graph media lookup failed (HTTP ${metaRes.status})`);
+            }
+            const mediaMeta = await metaRes.json();
+            const mediaUrl = String(mediaMeta?.url || '').trim();
+            if (!mediaUrl) {
+              throw new Error('Meta Graph response missing media URL');
+            }
+
+            const fileRes = await fetch(mediaUrl, {
+              headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            if (!fileRes.ok) {
+              throw new Error(`WhatsApp media download failed (HTTP ${fileRes.status})`);
+            }
+            const fileBuffer = Buffer.from(await fileRes.arrayBuffer());
+            const mimeType = String(mediaObj?.mime_type || mediaMeta?.mime_type || fileRes.headers.get('content-type') || 'application/octet-stream').trim();
+
+            const ext = mimeType.includes('pdf')
+              ? '.pdf'
+              : mimeType.includes('png')
+                ? '.png'
+                : mimeType.includes('webp')
+                  ? '.webp'
+                  : mimeType.includes('jpeg') || mimeType.includes('jpg')
+                    ? '.jpg'
+                    : '';
+            const rawFileName =
+              String(mediaObj?.filename || '').trim() ||
+              `WhatsApp_${msgType}_${Date.now()}${ext || '.bin'}`;
+
+            await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+            const safeName = `whatsapp-${Date.now()}-${sanitizeFileName(rawFileName)}`;
+            const targetFilePath = path.resolve(UPLOADS_DIR, safeName);
+            await fsp.writeFile(targetFilePath, fileBuffer);
+
+            const caption = String(mediaObj?.caption || '').trim();
+            let copies = 1;
+            if (caption) {
+              const copyMatch = caption.match(/(\d+)\s*(?:copies|copy|print|prints|x)/i);
+              if (copyMatch) copies = Math.max(1, Math.min(1000, Number(copyMatch[1]) || 1));
+            }
+            const colorMode = /colo[u]?r/i.test(caption) || /colo[u]?r/i.test(rawFileName) ? 'color' : 'bw';
+            const sideMode = /(double|both\s*sides?|back\s*to\s*back|duplex)/i.test(caption) ? 'double' : 'single';
+            const pageSize = /\blegal\b/i.test(caption)
+              ? 'Legal'
+              : /\ba3\b/i.test(caption)
+                ? 'A3'
+                : /\bpassport\b/i.test(caption)
+                  ? 'Passport'
+                  : 'A4';
+
+            const fromPhone = String(msg?.from || '').trim();
+            const customerName = contactMap.get(fromPhone) || 'WhatsApp Customer';
+
+            const newJob = {
+              record_type: 'local',
+              source: 'whatsapp',
+              whatsapp_message_id: msgId || undefined,
+              job_id: `whatsapp-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+              job_number: `WA-${String(Date.now()).slice(-4)}`,
+              file_name: rawFileName,
+              file_size: fileBuffer.length,
+              file_path: targetFilePath,
+              mime_type: mimeType,
+              copies,
+              color_mode: colorMode,
+              side_mode: sideMode,
+              page_size: pageSize,
+              status: 'pending',
+              created_at: new Date().toISOString(),
+              customer_name: customerName,
+              customer_phone: fromPhone,
+              payment_amount: 0,
+              payment_status: 'unpaid',
+              payment_method: 'cash',
+              notes: caption || 'Received via WhatsApp Business Cloud API',
+            };
+
+            state.localJobs.unshift(newJob);
+            await persistLocalJobs();
+            if (state.connected && state.selectedShopId) {
+              state.jobs.unshift(newJob);
+            }
+            pushActivity('info', newJob.job_number, `Auto-received from WhatsApp (${customerName}): ${rawFileName}`);
+
+            if (autoPrintEnabled) {
+              try {
+                await spoolFileToPrinter(targetFilePath, newJob);
+                newJob.status = 'ready';
+                await persistLocalJobs();
+                pushActivity('info', newJob.job_number, `Auto-printed WhatsApp file: ${rawFileName}`);
+              } catch (printErr) {
+                pushActivity('error', newJob.job_number, `Auto-print failed: ${printErr instanceof Error ? printErr.message : String(printErr)}`);
+              }
+            }
+
+            created.push(newJob.job_id);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            pushActivity('error', 'WHATSAPP', `Failed to fetch WhatsApp media (${mediaId}): ${detail}`);
+            skipped.push({ id: msgId, reason: detail });
+          }
+        }
+      }
+    }
+
+    sendJson(res, 200, { ok: true, createdCount: created.length, created, skipped });
     return;
   }
 

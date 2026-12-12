@@ -519,23 +519,28 @@
           </div>
 
           <div class="wa-steps-card">
-            <h4 class="wa-steps-title">⚡ How WhatsApp Printing Works:</h4>
+            <h4 class="wa-steps-title">🔄 Automatic Sync (WhatsApp Business Cloud API Webhook):</h4>
+            <div id="waWebhookStatusBox" class="muted-meta" style="font-size:12px;">Checking webhook status...</div>
+            <div class="input-with-btn" style="margin-top:4px;">
+              <input type="text" id="waWebhookUrlInput" readonly value="/api/whatsapp/webhook" aria-label="Webhook Callback URL" />
+              <button type="button" id="copyWaWebhookBtn" class="btn-outline-sm">Copy URL</button>
+            </div>
             <div class="wa-step-item">
               <div class="step-num">1</div>
               <div class="step-text">
-                <strong>Customer sends file:</strong> Customer scans your QR code or sends PDF/photos to your shop WhatsApp.
+                <strong>Set server environment variables:</strong> Configure <code>WHATSAPP_VERIFY_TOKEN</code> and <code>WHATSAPP_ACCESS_TOKEN</code> on your server (see <code>.env.example</code>).
               </div>
             </div>
             <div class="wa-step-item">
               <div class="step-num">2</div>
               <div class="step-text">
-                <strong>Copy or Drag from WhatsApp Web:</strong> In WhatsApp Web, right-click the image and click <em>Copy image</em>, or drag the downloaded file into this window.
+                <strong>Connect in Meta Developer Portal:</strong> Under <em>WhatsApp &rarr; Configuration &rarr; Webhook</em>, paste the Callback URL above with the same Verify Token, then subscribe to the <strong>messages</strong> field.
               </div>
             </div>
             <div class="wa-step-item">
               <div class="step-num">3</div>
               <div class="step-text">
-                <strong>Instant Paste (Ctrl+V):</strong> Press <kbd>Ctrl+V</kbd> anywhere on this station &mdash; the print dialog opens with the file ready. Set copies/color and hit Print!
+                <strong>Automatic collection:</strong> Any photo or PDF sent by a customer is downloaded automatically into your <strong>WhatsApp &amp; Uploads</strong> Inbox ready to print (captions like <em>&ldquo;3 copies colour double side&rdquo;</em> are applied automatically).
               </div>
             </div>
           </div>
@@ -639,7 +644,8 @@
               <input type="tel" id="waMiniPhoneInput" placeholder="Shop WhatsApp number" />
               <button type="button" id="waMiniSavePhoneBtn" class="btn-outline-sm">Save</button>
             </div>
-            <button type="button" id="waMiniOpenFullBtn" class="btn-outline-sm" style="width:100%;">Full Sync Instructions</button>
+            <button type="button" id="waMiniCopyWebhookBtn" class="btn-outline-sm" style="width:100%;">Copy Webhook URL</button>
+            <button type="button" id="waMiniOpenFullBtn" class="btn-outline-sm" style="width:100%;">Webhook Setup Guide</button>
           </div>
         </div>
       </div>

@@ -11,11 +11,14 @@ import { fileURLToPath } from 'node:url';
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
-const SPOOL_DIR = path.resolve(os.tmpdir(), 'chittidukan-print-spool');
-const UPLOADS_DIR = path.resolve(SPOOL_DIR, 'uploads');
-const LOCAL_JOBS_FILE = path.resolve(SPOOL_DIR, 'local-jobs.json');
-const PRINTERS_FILE = path.resolve(SPOOL_DIR, 'printers.json');
-const SOURCES_CONFIG_FILE = path.resolve(SPOOL_DIR, 'sources-config.json');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const LEGACY_TMP_DIR = path.resolve(os.tmpdir(), 'chittidukan-print-spool');
+const SPOOL_DIR = DATA_DIR;
+const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+const LOCAL_JOBS_FILE = path.resolve(DATA_DIR, 'local-jobs.json');
+const PRINTERS_FILE = path.resolve(DATA_DIR, 'printers.json');
+const SOURCES_CONFIG_FILE = path.resolve(DATA_DIR, 'sources-config.json');
+const APP_CONFIG_FILE = path.resolve(DATA_DIR, 'config.json');
 
 const WATCH_EXTENSIONS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.txt']);
 const WATCH_MIME_BY_EXT = {
@@ -78,9 +81,56 @@ const state = {
   lastScannerScan: null,
 };
 
+async function migrateLegacyFile(filename, targetPath) {
+  try {
+    const legacyPath = path.resolve(LEGACY_TMP_DIR, filename);
+    if (!fs.existsSync(targetPath) && fs.existsSync(legacyPath)) {
+      await fsp.copyFile(legacyPath, targetPath);
+      console.log(`Migrated ${filename} from temp folder to ${DATA_DIR}`);
+    }
+  } catch {
+    // ignore migration errors
+  }
+}
+
 async function initLocalStore() {
   try {
     await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+    await migrateLegacyFile('local-jobs.json', LOCAL_JOBS_FILE);
+    await migrateLegacyFile('printers.json', PRINTERS_FILE);
+    await migrateLegacyFile('sources-config.json', SOURCES_CONFIG_FILE);
+
+    if (fs.existsSync(APP_CONFIG_FILE)) {
+      const rawCfg = await fsp.readFile(APP_CONFIG_FILE, 'utf8');
+      const cfg = JSON.parse(rawCfg);
+      if (cfg && typeof cfg === 'object') {
+        if (typeof cfg.serverUrl === 'string' && cfg.serverUrl.trim()) {
+          state.serverUrl = cfg.serverUrl.trim().replace(/\/+$/, '');
+        }
+        if (cfg.selectedShopId !== undefined && cfg.selectedShopId !== null && cfg.selectedShopId !== '') {
+          state.selectedShopId = cfg.selectedShopId;
+        }
+        if (typeof cfg.whatsappNumber === 'string') {
+          state.whatsappNumber = cfg.whatsappNumber.trim();
+        }
+        if (cfg.mode === 'automate' || cfg.mode === 'manual') {
+          state.mode = cfg.mode;
+        }
+        if (cfg.autoScope === 'paid_only' || cfg.autoScope === 'all_pending') {
+          state.autoScope = cfg.autoScope;
+        }
+        if (typeof cfg.selectedPrinter === 'string' && cfg.selectedPrinter.trim()) {
+          state.selectedPrinter = cfg.selectedPrinter.trim();
+        }
+        if (typeof cfg.selectedPrinterBw === 'string' && cfg.selectedPrinterBw.trim()) {
+          state.selectedPrinterBw = cfg.selectedPrinterBw.trim();
+        }
+        if (typeof cfg.selectedPrinterColor === 'string' && cfg.selectedPrinterColor.trim()) {
+          state.selectedPrinterColor = cfg.selectedPrinterColor.trim();
+        }
+      }
+    }
+
     if (fs.existsSync(LOCAL_JOBS_FILE)) {
       const raw = await fsp.readFile(LOCAL_JOBS_FILE, 'utf8');
       const parsed = JSON.parse(raw);
@@ -119,9 +169,36 @@ async function initLocalStore() {
   }
 }
 
+async function persistAppConfig() {
+  try {
+    await fsp.mkdir(DATA_DIR, { recursive: true });
+    await fsp.writeFile(
+      APP_CONFIG_FILE,
+      JSON.stringify(
+        {
+          serverUrl: state.serverUrl,
+          selectedShopId: state.selectedShopId,
+          whatsappNumber: state.whatsappNumber,
+          mode: state.mode,
+          autoScope: state.autoScope,
+          selectedPrinter: state.selectedPrinter,
+          selectedPrinterBw: state.selectedPrinterBw,
+          selectedPrinterColor: state.selectedPrinterColor,
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+  } catch (err) {
+    console.warn('Could not persist app config:', err.message);
+  }
+}
+
 async function persistSourcesConfig() {
   try {
-    await fsp.mkdir(SPOOL_DIR, { recursive: true });
+    await fsp.mkdir(DATA_DIR, { recursive: true });
     await fsp.writeFile(
       SOURCES_CONFIG_FILE,
       JSON.stringify(
@@ -141,7 +218,7 @@ async function persistSourcesConfig() {
 
 async function persistLocalJobs() {
   try {
-    await fsp.mkdir(SPOOL_DIR, { recursive: true });
+    await fsp.mkdir(DATA_DIR, { recursive: true });
     await fsp.writeFile(LOCAL_JOBS_FILE, JSON.stringify(state.localJobs, null, 2), 'utf8');
   } catch (err) {
     console.warn('Could not persist local jobs:', err.message);
@@ -150,7 +227,7 @@ async function persistLocalJobs() {
 
 async function persistPrinters() {
   try {
-    await fsp.mkdir(SPOOL_DIR, { recursive: true });
+    await fsp.mkdir(DATA_DIR, { recursive: true });
     await fsp.writeFile(PRINTERS_FILE, JSON.stringify(state.customPrinters, null, 2), 'utf8');
   } catch (err) {
     console.warn('Could not persist printers:', err.message);
@@ -2185,8 +2262,34 @@ async function scanWatchFolder(force = false) {
       if (!fileStat.isFile() || fileStat.size === 0) continue;
 
       const fingerprint = `${fileStat.size}:${Math.floor(fileStat.mtimeMs)}`;
+      const fileTimeMs =
+        Number.isFinite(fileStat.mtimeMs) && fileStat.mtimeMs > 0
+          ? fileStat.mtimeMs
+          : (Number.isFinite(fileStat.birthtimeMs) && fileStat.birthtimeMs > 0 ? fileStat.birthtimeMs : Date.now());
+      const fileCreatedAt = new Date(fileTimeMs).toISOString();
       const seenKey = srcPath;
-      if (state.seenWatchFiles[seenKey] === fingerprint) continue;
+      if (state.seenWatchFiles[seenKey] === fingerprint) {
+        // Keep already-imported watch_folder jobs aligned with the real file date
+        const existingJob = state.localJobs.find(
+          (j) =>
+            j &&
+            j.source === 'watch_folder' &&
+            (j.source_file_path === srcPath ||
+              (j.file_name === entry.name && Number(j.file_size) === Number(fileStat.size))),
+        );
+        if (existingJob && existingJob.created_at !== fileCreatedAt) {
+          existingJob.created_at = fileCreatedAt;
+          existingJob.source_file_path = srcPath;
+          const mirrored = state.jobs.find((j) => j.job_id === existingJob.job_id);
+          if (mirrored) {
+            mirrored.created_at = fileCreatedAt;
+            mirrored.source_file_path = srcPath;
+          }
+          importedCount += 0; // no new import, mark dirty below
+          cfg._datesBackfilled = true;
+        }
+        continue;
+      }
 
       await fsp.mkdir(UPLOADS_DIR, { recursive: true });
       const safeName = `watch-${Date.now()}-${sanitizeFileName(entry.name)}`;
@@ -2196,6 +2299,7 @@ async function scanWatchFolder(force = false) {
       const newJob = {
         record_type: 'local',
         source: 'watch_folder',
+        source_file_path: srcPath,
         job_id: `watch-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
         job_number: `DIR-${String(Date.now()).slice(-4)}`,
         file_name: entry.name,
@@ -2207,7 +2311,8 @@ async function scanWatchFolder(force = false) {
         side_mode: cfg.sideMode === 'double' ? 'double' : 'single',
         page_size: 'A4',
         status: 'pending',
-        created_at: new Date().toISOString(),
+        created_at: fileCreatedAt,
+        imported_at: new Date().toISOString(),
         customer_name: 'Auto-Load Folder',
         customer_phone: '',
         payment_amount: 0,
@@ -2237,10 +2342,12 @@ async function scanWatchFolder(force = false) {
       importedCount += 1;
     }
 
+    const datesBackfilled = Boolean(cfg._datesBackfilled);
+    delete cfg._datesBackfilled;
     cfg.lastScanAt = new Date().toISOString();
     cfg.lastImportedCount = importedCount;
     cfg.lastError = null;
-    if (importedCount > 0) {
+    if (importedCount > 0 || datesBackfilled) {
       await persistLocalJobs();
       await persistSourcesConfig();
     }
@@ -3105,24 +3212,27 @@ async function handleApiRequest(req, res, pathname) {
       return;
     }
 
-    const xeroxShop =
+    const preferredShop =
+      shops.find((s) => String(s.shop_id) === String(state.selectedShopId)) ||
       shops.find((s) => s.accepts_print_uploads || String(s.category_name || '').toLowerCase().includes('xerox')) ||
       shops[0];
 
     state.connected = true;
     state.user = loginData.user;
     state.shops = shops;
-    state.selectedShopId = xeroxShop.shop_id;
-    state.whatsappNumber = xeroxShop.whatsapp_number || xeroxShop.phone || '';
-    state.mode = xeroxShop.auto_print_enabled ? 'automate' : 'manual';
+    state.selectedShopId = preferredShop.shop_id;
+    if (!state.whatsappNumber) {
+      state.whatsappNumber = preferredShop.whatsapp_number || preferredShop.phone || '';
+    }
     state.jobs = [];
     state.lastError = null;
     failedAutoJobIds.clear();
-    pushActivity('info', 'STATION', `Connected to ${xeroxShop.name}`);
+    await persistAppConfig();
+    pushActivity('info', 'STATION', `Connected to ${preferredShop.name}`);
     await detectPrinters();
     await syncFromChitti();
     startPollingLoop();
-    sendJson(res, 200, { ok: true, shop: xeroxShop });
+    sendJson(res, 200, { ok: true, shop: preferredShop });
     return;
   }
 
@@ -3211,6 +3321,7 @@ async function handleApiRequest(req, res, pathname) {
           : 'Switched to Manual Approval — review before printing',
       );
     }
+    await persistAppConfig();
     await syncFromChitti();
     sendJson(res, 200, {
       ok: true,

@@ -1,0 +1,17 @@
+{
+  "watchFolder": {
+    "enabled": false,
+    "dirPath": "",
+    "autoPrint": false,
+    "colorMode": "bw",
+    "sideMode": "single",
+    "copies": 1,
+    "lastScanAt": "2026-12-13T15:58:57.740Z",
+    "lastImportedCount": 0,
+    "lastError": null
+  },
+  "seenWatchFiles": {
+    "/tmp/sps-date-test-JSHpuk/today-doc.txt": "13:1797177537585",
+    "/tmp/sps-date-test-JSHpuk/yesterday-doc.txt": "17:1797091137585"
+  }
+}

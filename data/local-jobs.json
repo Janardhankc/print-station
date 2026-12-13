@@ -1,0 +1,26 @@
+[
+  {
+    "record_type": "local",
+    "source": "manual",
+    "job_id": "manual-1797169372883-e12e",
+    "job_number": "WALK-2883",
+    "file_name": "home_page2.png",
+    "file_size": 1285633,
+    "file_path": "/tmp/chittidukan-print-spool/uploads/manual-1797169372880-home_page2.png",
+    "mime_type": "image/png",
+    "copies": 1,
+    "color_mode": "bw",
+    "side_mode": "single",
+    "page_size": "A4",
+    "status": "pending",
+    "scheduled_at": null,
+    "schedule_repeat": "none",
+    "created_at": "2026-12-13T13:42:52.883Z",
+    "customer_name": "Walk-in Customer",
+    "customer_phone": "",
+    "payment_amount": 0,
+    "payment_status": "unpaid",
+    "payment_method": "cash",
+    "notes": ""
+  }
+]

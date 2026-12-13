@@ -281,6 +281,12 @@ function updateDateScopeButtons() {
   if (allBtn && dateBtn) {
     allBtn.classList.toggle('active', ui.dateScope === 'all');
     dateBtn.classList.toggle('active', ui.dateScope === 'date');
+    const [y, m, d] = String(ui.selectedDateKey || '').split('-').map(Number);
+    const shortLabel =
+      y && m && d
+        ? new Date(y, m - 1, d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+        : '';
+    dateBtn.textContent = ui.dateScope === 'date' && shortLabel ? `Date: ${shortLabel}` : 'Selected Date';
   }
 }
 
@@ -375,10 +381,14 @@ function render(state) {
   document.getElementById('scopeSelect').value = state.autoScope || 'paid_only';
 
   const jobs = state.jobs || [];
+  const activeDateJobs =
+    ui.dateScope === 'date'
+      ? jobs.filter((j) => getJobDateKey(j) === ui.selectedDateKey)
+      : jobs;
   let pending = 0;
   let printing = 0;
   let done = 0;
-  for (const j of jobs) {
+  for (const j of activeDateJobs) {
     if (isPendingStatus(j.status)) pending += 1;
     else if (isPrintingStatus(j.status)) printing += 1;
     else if (isDoneStatus(j.status)) done += 1;
@@ -438,7 +448,7 @@ function render(state) {
 
   updateDateScopeButtons();
   applyCalendarVisibility();
-  renderSourceCountsAndBar(jobs);
+  renderSourceCountsAndBar(activeDateJobs);
   renderCalendar(jobs);
   renderQueue(jobs);
   renderActivity(state.recentActivity || []);

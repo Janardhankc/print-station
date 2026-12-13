@@ -63,13 +63,13 @@ if not exist ".env" (
     echo [OK] Existing .env file kept unchanged.
 )
 
-REM 4. Ensure local print spool directory exists
+REM 4. Ensure persistent data and uploads directories exist
 echo.
-echo [3/4] Preparing local print spool folders...
-if not exist "%TEMP%\chittidukan-print-spool\uploads" (
-    mkdir "%TEMP%\chittidukan-print-spool\uploads" >nul 2>nul
+echo [3/4] Preparing persistent data folders...
+if not exist "data\uploads" (
+    mkdir "data\uploads" >nul 2>nul
 )
-echo [OK] Spool folder ready: %TEMP%\chittidukan-print-spool\uploads
+echo [OK] Persistent data folder ready: %~dp0data\uploads
 
 REM 5. Verify server and client syntax
 echo.

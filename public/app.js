@@ -566,6 +566,49 @@ function renderQueue(jobs) {
     const row = el('div', 'job-row');
 
     const top = el('div', 'job-top');
+    const mainCluster = el('div', 'job-main-cluster');
+
+    const thumbBtn = el('button', 'job-thumb-btn');
+    thumbBtn.type = 'button';
+    thumbBtn.title = 'Click to preview, edit image, adjust print options & print';
+    thumbBtn.setAttribute('aria-label', `Open preview and edit options for ${job.file_name}`);
+
+    const mimeStr = String(job.mime_type || '').toLowerCase();
+    const fileLower = String(job.file_name || '').toLowerCase();
+    const isImageFile = mimeStr.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/.test(fileLower);
+    const isPdfFile = mimeStr.includes('pdf') || fileLower.endsWith('.pdf');
+    const srcKeyForIcon = getJobSource(job);
+
+    if (isImageFile) {
+      const thumbImg = document.createElement('img');
+      thumbImg.src = `/api/jobs/${encodeURIComponent(job.job_id)}/preview`;
+      thumbImg.alt = job.file_name || 'Document';
+      thumbImg.loading = 'lazy';
+      thumbImg.onerror = () => {
+        thumbBtn.innerHTML = '';
+        thumbBtn.appendChild(el('span', 'job-thumb-icon', '🖼️'));
+        thumbBtn.appendChild(el('span', 'job-thumb-hint', 'Edit'));
+      };
+      thumbBtn.appendChild(thumbImg);
+      thumbBtn.appendChild(el('span', 'job-thumb-overlay', 'Edit'));
+    } else {
+      const fallbackIcon = isPdfFile
+        ? '📕'
+        : isOrder
+          ? '🧾'
+          : srcKeyForIcon === 'scanner'
+            ? '🖨️'
+            : srcKeyForIcon === 'watch_folder'
+              ? '📂'
+              : '📄';
+      const fallbackLabel = isPdfFile ? 'PDF' : isOrder ? 'Order' : 'Edit';
+      thumbBtn.appendChild(el('span', 'job-thumb-icon', fallbackIcon));
+      thumbBtn.appendChild(el('span', 'job-thumb-hint', fallbackLabel));
+    }
+
+    thumbBtn.addEventListener('click', () => openPreview(job));
+    mainCluster.appendChild(thumbBtn);
+
     const info = el('div');
     const titleText = isOrder
       ? `Order ${job.job_number} · ${job.file_name}`
@@ -616,16 +659,12 @@ function renderQueue(jobs) {
     rightCol.appendChild(statusBadge);
     rightCol.appendChild(sourceBadge);
     rightCol.appendChild(routeBadge);
-    top.appendChild(info);
+    mainCluster.appendChild(info);
+    top.appendChild(mainCluster);
     top.appendChild(rightCol);
     row.appendChild(top);
 
     const actions = el('div', 'job-actions');
-
-    const previewBtn = el('button', 'btn-outline-sm', 'Preview');
-    previewBtn.type = 'button';
-    previewBtn.addEventListener('click', () => openPreview(job));
-    actions.appendChild(previewBtn);
 
     const editBtn = el('button', 'btn-edit-sm', '✏️ Edit');
     editBtn.type = 'button';
@@ -706,6 +745,40 @@ function renderQueue(jobs) {
       });
       actions.appendChild(rejectBtn);
     }
+
+    const deleteBtn = el('button', 'btn-danger-sm', '🗑️ Delete');
+    deleteBtn.type = 'button';
+    deleteBtn.title = 'Delete this record from the queue';
+    let confirmTimer = null;
+    deleteBtn.addEventListener('click', async () => {
+      if (deleteBtn.dataset.armed !== 'true') {
+        deleteBtn.dataset.armed = 'true';
+        deleteBtn.textContent = 'Confirm Delete?';
+        if (confirmTimer) clearTimeout(confirmTimer);
+        confirmTimer = setTimeout(() => {
+          deleteBtn.dataset.armed = 'false';
+          deleteBtn.textContent = '🗑️ Delete';
+        }, 3000);
+        return;
+      }
+      if (confirmTimer) clearTimeout(confirmTimer);
+      deleteBtn.disabled = true;
+      deleteBtn.textContent = 'Deleting...';
+      try {
+        await apiJson(`/api/jobs/${encodeURIComponent(job.job_id)}`, { method: 'DELETE' });
+        await refreshState();
+      } catch (err) {
+        const errEl = document.getElementById('stationError');
+        if (errEl) {
+          errEl.textContent = err instanceof Error ? err.message : 'Unable to delete record';
+          errEl.classList.remove('hidden');
+        }
+        deleteBtn.disabled = false;
+        deleteBtn.dataset.armed = 'false';
+        deleteBtn.textContent = '🗑️ Delete';
+      }
+    });
+    actions.appendChild(deleteBtn);
 
     row.appendChild(actions);
     list.appendChild(row);
@@ -2314,7 +2387,7 @@ function openWatchFolderModal() {
   const statusEl = document.getElementById('watchFolderStatusText');
 
   if (pathInput) pathInput.value = wf.dirPath || '';
-  if (enabledSel) enabledSel.value = wf.enabled ? 'true' : 'false';
+  if (enabledSel) enabledSel.value = wf.dirPath ? (wf.enabled ? 'true' : 'false') : 'true';
   if (autoPrintSel) autoPrintSel.value = wf.autoPrint ? 'true' : 'false';
   if (colorSel) colorSel.value = wf.colorMode === 'color' ? 'color' : 'bw';
   if (copiesInput) copiesInput.value = String(wf.copies || 1);
@@ -2386,7 +2459,7 @@ document.getElementById('scanWatchFolderNowBtn')?.addEventListener('click', asyn
 
 void refreshState();
 setInterval(() => {
-  if (ui.lastState?.connected) {
+  if (ui.lastState?.connected || ui.lastState?.watchFolder?.enabled) {
     void refreshState();
   }
-}, 4000);
+}, 2500);

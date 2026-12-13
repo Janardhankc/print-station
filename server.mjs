@@ -2254,17 +2254,55 @@ async function scanWatchFolder(force = false) {
   }
 }
 
+let fsFolderWatcher = null;
+let fsWatchDebounceTimer = null;
+
+function restartWatchFolderWatcher() {
+  if (fsFolderWatcher) {
+    try {
+      fsFolderWatcher.close();
+    } catch {
+      // ignore close errors
+    }
+    fsFolderWatcher = null;
+  }
+  const dirPath = String(state.watchFolder.dirPath || '').trim();
+  if (!state.watchFolder.enabled || !dirPath) return;
+  try {
+    const resolvedDir = path.resolve(dirPath);
+    if (!fs.existsSync(resolvedDir)) return;
+    fsFolderWatcher = fs.watch(resolvedDir, () => {
+      if (fsWatchDebounceTimer) clearTimeout(fsWatchDebounceTimer);
+      fsWatchDebounceTimer = setTimeout(() => {
+        void scanWatchFolder(false);
+      }, 350);
+    });
+    fsFolderWatcher.on('error', () => {
+      // Fallback interval loop still scans automatically
+    });
+  } catch {
+    // Fallback interval loop still scans automatically
+  }
+}
+
 function startWatchFolderLoop() {
   if (watchFolderTimer) clearInterval(watchFolderTimer);
+  restartWatchFolderWatcher();
+  if (state.watchFolder.enabled && state.watchFolder.dirPath) {
+    void scanWatchFolder(false);
+  }
   watchFolderTimer = setInterval(() => {
     if (state.watchFolder.enabled && state.watchFolder.dirPath) {
       void scanWatchFolder(false);
     }
-  }, POLL_INTERVAL_MS);
+  }, 2500);
 }
 
 async function handleApiRequest(req, res, pathname) {
   if (req.method === 'GET' && pathname === '/api/state') {
+    if (state.watchFolder.enabled && state.watchFolder.dirPath) {
+      await scanWatchFolder(false);
+    }
     const allJobs = state.connected && state.selectedShopId
       ? state.jobs
       : state.localJobs;
@@ -2515,14 +2553,20 @@ async function handleApiRequest(req, res, pathname) {
 
   if (req.method === 'PATCH' && pathname === '/api/watch-folder') {
     const body = await readJsonBody(req).catch(() => ({}));
+    const prevPath = state.watchFolder.dirPath;
     if (body.dirPath !== undefined) state.watchFolder.dirPath = String(body.dirPath || '').trim();
-    if (body.enabled !== undefined) state.watchFolder.enabled = Boolean(body.enabled);
+    if (body.enabled !== undefined) {
+      state.watchFolder.enabled = Boolean(body.enabled);
+    } else if (state.watchFolder.dirPath && state.watchFolder.dirPath !== prevPath) {
+      state.watchFolder.enabled = true;
+    }
     if (body.autoPrint !== undefined) state.watchFolder.autoPrint = Boolean(body.autoPrint);
     if (body.colorMode !== undefined) state.watchFolder.colorMode = body.colorMode === 'color' ? 'color' : 'bw';
     if (body.sideMode !== undefined) state.watchFolder.sideMode = body.sideMode === 'double' ? 'double' : 'single';
     if (body.copies !== undefined) state.watchFolder.copies = Math.max(1, Math.min(1000, Number(body.copies) || 1));
     state.watchFolder.lastError = null;
     await persistSourcesConfig();
+    restartWatchFolderWatcher();
     if (state.watchFolder.enabled && state.watchFolder.dirPath) {
       await scanWatchFolder(true);
     }
@@ -2530,7 +2574,7 @@ async function handleApiRequest(req, res, pathname) {
       'info',
       'FOLDER',
       state.watchFolder.enabled
-        ? `Auto-load folder enabled: ${state.watchFolder.dirPath || '(no path set)'}`
+        ? `Auto-load folder active (auto-scanning): ${state.watchFolder.dirPath || '(no path set)'}`
         : 'Auto-load folder paused',
     );
     sendJson(res, 200, {
@@ -3021,6 +3065,54 @@ async function handleApiRequest(req, res, pathname) {
 
     pushActivity('info', targetRecord.job_number, `Transformed/edited attachment (${targetRecord.file_name})`);
     sendJson(res, 200, { ok: true, job: targetRecord });
+    return;
+  }
+
+  const jobDeleteMatch = pathname.match(/^\/api\/jobs\/([^/]+)$/);
+  if (jobDeleteMatch && req.method === 'DELETE') {
+    const jobId = decodeURIComponent(jobDeleteMatch[1]);
+    const localIdx = state.localJobs.findIndex((j) => String(j.job_id) === String(jobId));
+    const jobIdx = state.jobs.findIndex((j) => String(j.job_id) === String(jobId));
+    const targetRecord = (localIdx >= 0 ? state.localJobs[localIdx] : null) || (jobIdx >= 0 ? state.jobs[jobIdx] : null);
+
+    if (!targetRecord) {
+      sendJson(res, 404, { error: 'Record not found' });
+      return;
+    }
+
+    if (localIdx >= 0) {
+      const removed = state.localJobs.splice(localIdx, 1)[0];
+      if (removed?.file_path) {
+        const resolvedFile = path.resolve(removed.file_path);
+        const insideSpool =
+          resolvedFile.startsWith(UPLOADS_DIR + path.sep) ||
+          resolvedFile.startsWith(SPOOL_DIR + path.sep);
+        if (insideSpool) {
+          await fsp.unlink(resolvedFile).catch(() => {});
+        }
+      }
+      await persistLocalJobs();
+    }
+
+    if (jobIdx >= 0) {
+      state.jobs.splice(jobIdx, 1);
+    }
+
+    if (targetRecord.record_type !== 'local' && state.connected && state.selectedShopId) {
+      const remotePath = targetRecord.record_type === 'order'
+        ? `/api/seller/shops/${state.selectedShopId}/orders/${targetRecord.order_id}`
+        : `/api/seller/shops/${state.selectedShopId}/print-jobs/${jobId}`;
+      const delRes = await chittiFetch(remotePath, { method: 'DELETE' }).catch(() => null);
+      if (delRes && (delRes.status === 404 || delRes.status === 405)) {
+        await chittiFetch(remotePath, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'cancelled' }),
+        }).catch(() => {});
+      }
+    }
+
+    pushActivity('info', targetRecord.job_number || jobId, `Deleted record: ${targetRecord.file_name || jobId}`);
+    sendJson(res, 200, { ok: true, deletedId: jobId });
     return;
   }
 

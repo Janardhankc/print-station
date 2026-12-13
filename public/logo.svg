@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Smart Print Station logo">
+  <defs>
+    <linearGradient id="spsGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f766e" />
+      <stop offset="100%" stop-color="#0b6e4f" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#spsGrad)" />
+  <!-- Top paper sheet -->
+  <rect x="20" y="11" width="24" height="14" rx="2.5" fill="#ecfdf5" />
+  <!-- Printer body -->
+  <rect x="11" y="23" width="42" height="21" rx="5" fill="#ffffff" />
+  <!-- Status indicator dot -->
+  <circle cx="45" cy="30" r="2.2" fill="#10b981" />
+  <!-- Accent scan line across printer front -->
+  <rect x="17" y="29" width="22" height="2.4" rx="1.2" fill="#99f6e4" />
+  <!-- Output slot -->
+  <rect x="17" y="36" width="30" height="3.2" rx="1.6" fill="#0f766e" opacity="0.22" />
+  <!-- Printed output sheet -->
+  <rect x="20" y="38" width="24" height="15" rx="2.5" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5" />
+  <!-- Text lines on output sheet -->
+  <rect x="25" y="42.5" width="14" height="2.2" rx="1.1" fill="#0f766e" />
+  <rect x="25" y="47" width="10" height="2.2" rx="1.1" fill="#5eead4" />
+</svg>

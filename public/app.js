@@ -10,11 +10,135 @@ const ui = {
   selectedDateKey: toDateKey(new Date()),
   dateScope: 'all', // 'all' | 'date'
   filter: 'all',
+  sourceFilter: 'all', // 'all' | 'chitti' | 'manual' | 'scanner' | 'whatsapp' | 'watch_folder'
+  calendarOpen: false,
   previewJob: null,
   lastState: null,
   lastShopId: null,
   hasAutoFocusedMonth: false,
 };
+
+const SOURCE_META = {
+  chitti: { label: 'ChittiDukan Service', short: 'ChittiDukan', cls: 'src-chitti' },
+  manual: { label: 'Manual Upload', short: 'Manual', cls: 'src-manual' },
+  scanner: { label: 'Scanning Machine', short: 'Scanner', cls: 'src-scanner' },
+  whatsapp: { label: 'WhatsApp API', short: 'WhatsApp', cls: 'src-whatsapp' },
+  watch_folder: { label: 'Auto-Load Folder', short: 'Auto Folder', cls: 'src-watch_folder' },
+};
+
+function getJobSource(job) {
+  const raw = String(job?.source || '').trim().toLowerCase();
+  if (raw === 'whatsapp') return 'whatsapp';
+  if (raw === 'scanner') return 'scanner';
+  if (raw === 'watch_folder') return 'watch_folder';
+  if (raw === 'manual' || raw === 'walkin' || raw === 'email') return 'manual';
+  if (job?.record_type === 'local') return 'manual';
+  return 'chitti';
+}
+
+function applyCalendarVisibility() {
+  const split = document.getElementById('tabCalendar');
+  const calPanel = document.getElementById('calendarPanel');
+  const toggleBtn = document.getElementById('toggleCalendarBtn');
+  const isOpen = Boolean(ui.calendarOpen);
+  if (calPanel) calPanel.classList.toggle('hidden', !isOpen);
+  if (split) split.classList.toggle('calendar-collapsed', !isOpen);
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('active-toggle', isOpen);
+    toggleBtn.setAttribute('aria-expanded', String(isOpen));
+    toggleBtn.textContent = isOpen ? '📅 Hide Calendar' : '📅 Calendar';
+  }
+}
+
+function renderSourceCountsAndBar(jobs) {
+  const counts = { all: jobs.length, chitti: 0, manual: 0, scanner: 0, whatsapp: 0, watch_folder: 0 };
+  for (const j of jobs) {
+    const src = getJobSource(j);
+    if (counts[src] !== undefined) counts[src] += 1;
+  }
+  const setText = (id, val) => {
+    const node = document.getElementById(id);
+    if (node) node.textContent = String(val);
+  };
+  setText('srcCountAll', counts.all);
+  setText('srcCountChitti', counts.chitti);
+  setText('srcCountManual', counts.manual);
+  setText('srcCountScanner', counts.scanner);
+  setText('srcCountWhatsapp', counts.whatsapp);
+  setText('srcCountWatchFolder', counts.watch_folder);
+
+  document.querySelectorAll('.source-tab').forEach((btn) => {
+    btn.classList.toggle('active', (btn.dataset.sourceFilter || 'all') === ui.sourceFilter);
+  });
+
+  const ctx = document.getElementById('sourceContextBar');
+  if (!ctx) return;
+  ctx.innerHTML = '';
+
+  if (ui.sourceFilter === 'all') {
+    ctx.classList.add('hidden');
+    return;
+  }
+
+  ctx.classList.remove('hidden');
+  const textCol = el('div');
+  const actCol = el('div', 'source-context-actions');
+
+  if (ui.sourceFilter === 'chitti') {
+    textCol.textContent = 'Orders and print jobs synced from your connected ChittiDukan store server.';
+    const btn = el('button', 'btn-outline-sm', 'Sync Now');
+    btn.type = 'button';
+    btn.addEventListener('click', () => document.getElementById('syncNowBtn')?.click());
+    actCol.appendChild(btn);
+  } else if (ui.sourceFilter === 'manual') {
+    textCol.textContent = 'Walk-in, pendrive, drag-and-drop, and email/Bluetooth files uploaded directly.';
+    const btn = el('button', 'btn-primary-sm', '+ Upload File');
+    btn.type = 'button';
+    btn.addEventListener('click', () => openUploadModal(null, 'manual'));
+    actCol.appendChild(btn);
+  } else if (ui.sourceFilter === 'scanner') {
+    const sc = ui.lastState?.lastScannerScan;
+    textCol.textContent = sc
+      ? `${sc.count > 0 ? `${sc.count} scanner(s) detected.` : 'No scanner detected yet.'} Capture directly or import a scanned file.`
+      : 'Detect connected scanning machines and capture pages straight into the print queue.';
+    const importBtn = el('button', 'btn-outline-sm', 'Import Scanned File');
+    importBtn.type = 'button';
+    importBtn.addEventListener('click', () => openUploadModal(null, 'scanner'));
+    const scanBtn = el('button', 'btn-primary-sm', 'Open Scanner');
+    scanBtn.type = 'button';
+    scanBtn.addEventListener('click', openScannerModal);
+    actCol.appendChild(importBtn);
+    actCol.appendChild(scanBtn);
+  } else if (ui.sourceFilter === 'whatsapp') {
+    const wh = ui.lastState?.whatsappWebhook;
+    textCol.textContent = wh?.configured
+      ? 'WhatsApp Cloud API webhook is active and receiving customer files automatically.'
+      : 'WhatsApp webhook needs server tokens for auto-sync. You can also paste images with Ctrl+V.';
+    const btn = el('button', 'btn-whatsapp-sm', 'Open WhatsApp Pop-up');
+    btn.type = 'button';
+    btn.addEventListener('click', () => openWaMiniPopup('inbox'));
+    actCol.appendChild(btn);
+  } else if (ui.sourceFilter === 'watch_folder') {
+    const wf = ui.lastState?.watchFolder;
+    textCol.textContent = wf?.dirPath
+      ? `${wf.enabled ? 'Watching' : 'Paused'}: ${wf.dirPath}${wf.lastError ? ` (Error: ${wf.lastError})` : ''}`
+      : 'No folder path configured yet. Point to any local folder to auto-load new files.';
+    const checkBtn = el('button', 'btn-outline-sm', 'Check Now');
+    checkBtn.type = 'button';
+    checkBtn.addEventListener('click', async () => {
+      await apiJson('/api/watch-folder/scan-now', { method: 'POST' }).catch(() => {});
+      await refreshState();
+    });
+    const cfgBtn = el('button', 'btn-primary-sm', 'Configure Folder');
+    cfgBtn.type = 'button';
+    cfgBtn.addEventListener('click', openWatchFolderModal);
+    actCol.appendChild(checkBtn);
+    actCol.appendChild(cfgBtn);
+  }
+
+  ctx.appendChild(textCol);
+  ctx.appendChild(actCol);
+}
 
 function parseJobDate(input) {
   if (input === null || input === undefined || input === '') return null;
@@ -300,6 +424,8 @@ function render(state) {
   }
 
   updateDateScopeButtons();
+  applyCalendarVisibility();
+  renderSourceCountsAndBar(jobs);
   renderCalendar(jobs);
   renderQueue(jobs);
   renderActivity(state.recentActivity || []);
@@ -376,16 +502,23 @@ function renderQueue(jobs) {
     return db - da;
   });
 
-  const scopedJobs = ui.dateScope === 'date'
-    ? sortedJobs.filter((j) => getJobDateKey(j) === ui.selectedDateKey)
-    : sortedJobs;
+  const sourceScopedJobs = ui.sourceFilter === 'all'
+    ? sortedJobs
+    : sortedJobs.filter((j) => getJobSource(j) === ui.sourceFilter);
 
+  const scopedJobs = ui.dateScope === 'date'
+    ? sourceScopedJobs.filter((j) => getJobDateKey(j) === ui.selectedDateKey)
+    : sourceScopedJobs;
+
+  const activeSourceLabel = ui.sourceFilter === 'all' ? '' : ` · ${SOURCE_META[ui.sourceFilter]?.label || ui.sourceFilter}`;
   if (ui.dateScope === 'date') {
-    document.getElementById('selectedDateHeading').textContent = formatReadableDate(ui.selectedDateKey);
+    document.getElementById('selectedDateHeading').textContent = `${formatReadableDate(ui.selectedDateKey)}${activeSourceLabel}`;
     document.getElementById('selectedDateSub').textContent =
-      `${scopedJobs.length} record(s) on this date (${jobs.length} total for shop)`;
+      `${scopedJobs.length} record(s) on this date (${sourceScopedJobs.length} in this source)`;
   } else {
-    document.getElementById('selectedDateHeading').textContent = 'All Shop Orders & Print Requests';
+    document.getElementById('selectedDateHeading').textContent = ui.sourceFilter === 'all'
+      ? 'All Shop Orders & Print Requests'
+      : `${SOURCE_META[ui.sourceFilter]?.label || 'Source'} Records`;
     document.getElementById('selectedDateSub').textContent =
       `${scopedJobs.length} total record(s) across all dates`;
   }
@@ -402,15 +535,15 @@ function renderQueue(jobs) {
 
   if (filtered.length === 0) {
     const empty = el('div', 'empty-state');
-    if (ui.dateScope === 'date' && jobs.length > 0 && scopedJobs.length === 0) {
+    if (ui.dateScope === 'date' && sourceScopedJobs.length > 0 && scopedJobs.length === 0) {
       empty.appendChild(
         el(
           'div',
           '',
-          `No records on ${formatReadableDate(ui.selectedDateKey)}. This shop has ${jobs.length} record(s) on other dates.`,
+          `No records on ${formatReadableDate(ui.selectedDateKey)}. This source has ${sourceScopedJobs.length} record(s) on other dates.`,
         ),
       );
-      const showAllBtn = el('button', 'btn-primary-sm', 'Show All Shop Records');
+      const showAllBtn = el('button', 'btn-primary-sm', 'Show All Dates');
       showAllBtn.type = 'button';
       showAllBtn.addEventListener('click', () => {
         ui.dateScope = 'all';
@@ -419,6 +552,8 @@ function renderQueue(jobs) {
       empty.appendChild(showAllBtn);
     } else if (scopedJobs.length > 0) {
       empty.textContent = `No ${ui.filter} records in this view. Try switching the status filter to "All".`;
+    } else if (ui.sourceFilter !== 'all') {
+      empty.textContent = `No records from ${SOURCE_META[ui.sourceFilter]?.label || ui.sourceFilter} yet.`;
     } else {
       empty.textContent = 'No orders or print jobs found for this shop yet. New customer orders will appear here automatically.';
     }
@@ -472,9 +607,14 @@ function renderQueue(jobs) {
       `${isColor ? '🎨 Colour Printer' : '📄 B&W Printer'}: ${targetPrinterName}`,
     );
 
+    const srcKey = getJobSource(job);
+    const srcInfo = SOURCE_META[srcKey] || SOURCE_META.manual;
+    const sourceBadge = el('span', `job-source-badge ${srcInfo.cls}`, srcInfo.short);
+
     const statusBadge = el('div', 'job-status', statusText(job.status, job.record_type));
     const rightCol = el('div', 'job-status-cluster');
     rightCol.appendChild(statusBadge);
+    rightCol.appendChild(sourceBadge);
     rightCol.appendChild(routeBadge);
     top.appendChild(info);
     top.appendChild(rightCol);
@@ -1091,7 +1231,7 @@ function setUploadSelectedFile(file) {
   }
 }
 
-function openUploadModal(initialFile = null, initialSource = 'walkin') {
+function openUploadModal(initialFile = null, initialSource = 'manual') {
   const modal = document.getElementById('uploadModal');
   const errorEl = document.getElementById('uploadError');
   errorEl?.classList.add('hidden');
@@ -1105,12 +1245,20 @@ function openUploadModal(initialFile = null, initialSource = 'walkin') {
     setUploadSelectedFile(null);
   }
 
+  const normalizedSource = initialSource === 'walkin' ? 'manual' : (initialSource || 'manual');
   const sourceSelect = document.getElementById('uploadSource');
-  if (sourceSelect) sourceSelect.value = initialSource || 'walkin';
+  if (sourceSelect) sourceSelect.value = normalizedSource;
 
   const nameInput = document.getElementById('uploadCustomerName');
   if (nameInput) {
-    nameInput.value = initialSource === 'whatsapp' ? 'WhatsApp Customer' : 'Walk-in Customer';
+    nameInput.value =
+      normalizedSource === 'whatsapp'
+        ? 'WhatsApp Customer'
+        : normalizedSource === 'scanner'
+          ? 'Scanning Machine'
+          : normalizedSource === 'watch_folder'
+            ? 'Auto-Load Folder'
+            : 'Walk-in Customer';
   }
 
   const copiesInput = document.getElementById('uploadCopies');
@@ -1132,9 +1280,12 @@ function openUploadModal(initialFile = null, initialSource = 'walkin') {
 
   const titleEl = document.getElementById('uploadModalTitle');
   const subEl = document.getElementById('uploadModalSub');
-  if (initialSource === 'whatsapp') {
+  if (normalizedSource === 'whatsapp') {
     if (titleEl) titleEl.textContent = '📱 WhatsApp Image / Document Print';
     if (subEl) subEl.textContent = 'Pasted directly from WhatsApp Web — review options and print';
+  } else if (normalizedSource === 'scanner') {
+    if (titleEl) titleEl.textContent = '🖨️ Import Scanned File';
+    if (subEl) subEl.textContent = 'Add a scanned image or PDF straight to the Scanning Machines queue';
   } else {
     if (titleEl) titleEl.textContent = 'Manual Upload & Print (Walk-In)';
     if (subEl) subEl.textContent = 'Upload documents from pendrive, desktop, or mobile file transfer';
@@ -1997,6 +2148,239 @@ document.getElementById('saveTransformBtn')?.addEventListener('click', async () 
   } finally {
     btn.disabled = false;
     btn.textContent = originalText;
+  }
+});
+
+// --- Calendar Toggle & File Sources Controls ---
+document.getElementById('toggleCalendarBtn')?.addEventListener('click', () => {
+  ui.calendarOpen = !ui.calendarOpen;
+  applyCalendarVisibility();
+});
+
+document.getElementById('closeCalendarBtn')?.addEventListener('click', () => {
+  ui.calendarOpen = false;
+  applyCalendarVisibility();
+});
+
+document.querySelectorAll('.source-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    ui.sourceFilter = btn.dataset.sourceFilter || 'all';
+    if (ui.lastState) render(ui.lastState);
+  });
+});
+
+// --- Scanning Machines Modal Logic ---
+function openScannerModal() {
+  document.getElementById('scannerError')?.classList.add('hidden');
+  document.getElementById('scannerModal')?.classList.remove('hidden');
+  const scanners = ui.lastState?.scanners || [];
+  const select = document.getElementById('scannerDeviceSelect');
+  if (select) {
+    select.innerHTML = '';
+    const defOpt = el('option', '', 'Default System Scanner');
+    defOpt.value = '';
+    select.appendChild(defOpt);
+    for (const sc of scanners) {
+      const opt = el('option', '', sc.name || sc.id);
+      opt.value = sc.id;
+      select.appendChild(opt);
+    }
+  }
+}
+
+function closeScannerModal() {
+  document.getElementById('scannerModal')?.classList.add('hidden');
+}
+
+document.getElementById('openScannerBtn')?.addEventListener('click', openScannerModal);
+document.getElementById('closeScannerModalBtn')?.addEventListener('click', closeScannerModal);
+document.getElementById('importScanFileBtn')?.addEventListener('click', () => {
+  closeScannerModal();
+  openUploadModal(null, 'scanner');
+});
+
+document.getElementById('scanScannersBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('scanScannersBtn');
+  const listEl = document.getElementById('detectedScannersList');
+  const select = document.getElementById('scannerDeviceSelect');
+  if (!btn || !listEl) return;
+
+  btn.disabled = true;
+  btn.textContent = 'Detecting...';
+  listEl.innerHTML = '';
+  listEl.appendChild(el('div', 'muted-meta', 'Checking connected scanning machines...'));
+
+  try {
+    const data = await apiJson('/api/scanners/scan', { method: 'POST' });
+    listEl.innerHTML = '';
+    const scanners = data.scanners || [];
+    const summaryText = Array.isArray(data.methodsTried) && data.methodsTried.length > 0
+      ? data.methodsTried
+          .map((m) => `${m.name}: ${m.status === 'found' ? `${m.count} found` : m.status === 'none' ? 'none' : 'unavailable'}`)
+          .join(' · ')
+      : '';
+
+    if (select) {
+      select.innerHTML = '';
+      const defOpt = el('option', '', 'Default System Scanner');
+      defOpt.value = '';
+      select.appendChild(defOpt);
+      for (const sc of scanners) {
+        const opt = el('option', '', sc.name || sc.id);
+        opt.value = sc.id;
+        select.appendChild(opt);
+      }
+    }
+
+    if (scanners.length === 0) {
+      const empty = el('div', 'scanned-empty-state');
+      empty.appendChild(el('div', 'scanned-empty-title', 'No scanning machines detected'));
+      if (data.message) empty.appendChild(el('div', 'muted-meta', data.message));
+      if (summaryText) empty.appendChild(el('div', 'muted-meta', `Checks run — ${summaryText}`));
+      listEl.appendChild(empty);
+    } else {
+      for (const sc of scanners) {
+        const item = el('div', 'scanned-printer-item');
+        const info = el('div');
+        info.appendChild(el('div', '', sc.name));
+        info.appendChild(el('span', 'muted-meta', `${sc.sourceLabel || 'Scanner'} · ${sc.id}`));
+        item.appendChild(info);
+        const selBtn = el('button', 'btn-primary-sm', 'Use');
+        selBtn.type = 'button';
+        selBtn.addEventListener('click', () => {
+          if (select) select.value = sc.id;
+        });
+        item.appendChild(selBtn);
+        listEl.appendChild(item);
+      }
+    }
+    await refreshState();
+  } catch (err) {
+    listEl.innerHTML = '';
+    listEl.appendChild(el('div', 'alert-error', err instanceof Error ? err.message : 'Scanner detection failed'));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔍 Detect Scanners';
+  }
+});
+
+async function submitScannerCapture(printNow = false) {
+  const errEl = document.getElementById('scannerError');
+  errEl?.classList.add('hidden');
+  const queueBtn = document.getElementById('captureScanQueueBtn');
+  const printBtn = document.getElementById('captureScanPrintBtn');
+  if (queueBtn) queueBtn.disabled = true;
+  if (printBtn) printBtn.disabled = true;
+  try {
+    await apiJson('/api/scanners/capture', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceId: document.getElementById('scannerDeviceSelect')?.value || '',
+        colorMode: document.getElementById('scannerColorMode')?.value || 'color',
+        copies: parseInt(document.getElementById('scannerCopies')?.value, 10) || 1,
+        sideMode: document.getElementById('scannerSideMode')?.value || 'single',
+        printNow: Boolean(printNow),
+      }),
+    });
+    closeScannerModal();
+    ui.sourceFilter = 'scanner';
+    await refreshState();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err instanceof Error ? err.message : 'Could not scan document';
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (queueBtn) queueBtn.disabled = false;
+    if (printBtn) printBtn.disabled = false;
+  }
+}
+
+document.getElementById('captureScanQueueBtn')?.addEventListener('click', () => void submitScannerCapture(false));
+document.getElementById('scannerForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  void submitScannerCapture(true);
+});
+
+// --- Auto-Load Folder Modal Logic ---
+function openWatchFolderModal() {
+  const wf = ui.lastState?.watchFolder || {};
+  document.getElementById('watchFolderError')?.classList.add('hidden');
+  const pathInput = document.getElementById('watchFolderPathInput');
+  const enabledSel = document.getElementById('watchFolderEnabledSelect');
+  const autoPrintSel = document.getElementById('watchFolderAutoPrintSelect');
+  const colorSel = document.getElementById('watchFolderColorSelect');
+  const copiesInput = document.getElementById('watchFolderCopiesInput');
+  const statusEl = document.getElementById('watchFolderStatusText');
+
+  if (pathInput) pathInput.value = wf.dirPath || '';
+  if (enabledSel) enabledSel.value = wf.enabled ? 'true' : 'false';
+  if (autoPrintSel) autoPrintSel.value = wf.autoPrint ? 'true' : 'false';
+  if (colorSel) colorSel.value = wf.colorMode === 'color' ? 'color' : 'bw';
+  if (copiesInput) copiesInput.value = String(wf.copies || 1);
+  if (statusEl) {
+    statusEl.textContent = wf.lastScanAt
+      ? `Last checked ${new Date(wf.lastScanAt).toLocaleTimeString('en-IN')} · ${wf.trackedCount || 0} file(s) tracked.${wf.lastError ? ` Error: ${wf.lastError}` : ''}`
+      : 'Supports .pdf, .png, .jpg, .jpeg, .webp, .txt files.';
+  }
+
+  document.getElementById('watchFolderModal')?.classList.remove('hidden');
+}
+
+function closeWatchFolderModal() {
+  document.getElementById('watchFolderModal')?.classList.add('hidden');
+}
+
+document.getElementById('openWatchFolderBtn')?.addEventListener('click', openWatchFolderModal);
+document.getElementById('closeWatchFolderModalBtn')?.addEventListener('click', closeWatchFolderModal);
+document.getElementById('cancelWatchFolderBtn')?.addEventListener('click', closeWatchFolderModal);
+
+document.getElementById('watchFolderForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('watchFolderError');
+  errEl?.classList.add('hidden');
+  try {
+    const res = await apiJson('/api/watch-folder', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        dirPath: document.getElementById('watchFolderPathInput')?.value.trim() || '',
+        enabled: document.getElementById('watchFolderEnabledSelect')?.value === 'true',
+        autoPrint: document.getElementById('watchFolderAutoPrintSelect')?.value === 'true',
+        colorMode: document.getElementById('watchFolderColorSelect')?.value || 'bw',
+        copies: parseInt(document.getElementById('watchFolderCopiesInput')?.value, 10) || 1,
+      }),
+    });
+    if (res.watchFolder?.lastError && errEl) {
+      errEl.textContent = res.watchFolder.lastError;
+      errEl.classList.remove('hidden');
+      await refreshState();
+      return;
+    }
+    closeWatchFolderModal();
+    await refreshState();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err instanceof Error ? err.message : 'Failed to save folder settings';
+      errEl.classList.remove('hidden');
+    }
+  }
+});
+
+document.getElementById('scanWatchFolderNowBtn')?.addEventListener('click', async () => {
+  const errEl = document.getElementById('watchFolderError');
+  const statusEl = document.getElementById('watchFolderStatusText');
+  errEl?.classList.add('hidden');
+  try {
+    const res = await apiJson('/api/watch-folder/scan-now', { method: 'POST' });
+    if (statusEl) {
+      statusEl.textContent = `Checked just now — imported ${res.importedCount || 0} new file(s).`;
+    }
+    await refreshState();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err instanceof Error ? err.message : 'Failed to check folder';
+      errEl.classList.remove('hidden');
+    }
   }
 });
 

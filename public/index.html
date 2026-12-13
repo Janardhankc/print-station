@@ -3,7 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ChittiDukan Print Station — Store Xerox Console</title>
+    <title>Smart Print Station — Print &amp; Scan Console</title>
+    <meta name="description" content="Smart Print Station for managing prints, scanning machines, WhatsApp uploads, manual uploads, and auto-load folders." />
+    <meta property="og:title" content="Smart Print Station" />
+    <meta property="og:description" content="Unified print and scan console for ChittiDukan Service, Manual Upload, Scanning Machines, WhatsApp API, and Auto-Load Folders." />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -15,7 +19,10 @@
   <body>
     <header class="topbar">
       <div class="topbar-inner">
-        <div class="brand">ChittiDukan Print Station</div>
+        <div class="brand">
+          <img src="/logo.svg" alt="Smart Print Station" class="brand-logo" />
+          <span>Smart Print Station</span>
+        </div>
         <nav class="nav-links" aria-label="Station sections">
           <button type="button" class="nav-link active" data-tab="calendar">Calendar Queue</button>
           <button type="button" class="nav-link" data-tab="activity">Print History</button>
@@ -31,7 +38,10 @@
       <!-- Connect View -->
       <section id="connectView" class="connect-wrap">
         <div class="connect-card">
-          <h1>Connect Store Xerox Station</h1>
+          <div class="connect-brand-row">
+            <img src="/logo.svg" alt="Smart Print Station" class="connect-logo" />
+            <h1>Smart Print Station</h1>
+          </div>
           <p class="muted">
             Sign in with your ChittiDukan store owner or staff login to sync customer print uploads directly to your shop printer.
           </p>
@@ -63,7 +73,7 @@
           <div class="toolbar-top">
             <div>
               <div class="shop-row">
-                <h1 id="shopTitle" class="shop-title">Print Station</h1>
+                <h1 id="shopTitle" class="shop-title">Smart Print Station</h1>
                 <select id="shopSelect" class="select-compact hidden" aria-label="Select store"></select>
               </div>
               <div id="stationSub" class="muted-meta">Ready for print requests</div>
@@ -130,15 +140,16 @@
           <div id="stationError" class="alert-error hidden"></div>
         </section>
 
-        <!-- Tab: Passport Calendar & Selected Day Queue -->
-        <section id="tabCalendar" class="calendar-split">
-          <div class="panel calendar-panel">
+        <!-- Tab: File Sources Queue & Toggleable Calendar -->
+        <section id="tabCalendar" class="calendar-split calendar-collapsed">
+          <div id="calendarPanel" class="panel calendar-panel hidden">
             <div class="cal-header">
               <h2 id="calMonthTitle" class="cal-title tabular">Month Year</h2>
               <div class="cal-nav">
                 <button type="button" id="prevMonthBtn" class="btn-icon" aria-label="Previous month">&lsaquo;</button>
                 <button type="button" id="todayBtn" class="btn-outline-sm">Today</button>
                 <button type="button" id="nextMonthBtn" class="btn-icon" aria-label="Next month">&rsaquo;</button>
+                <button type="button" id="closeCalendarBtn" class="btn-outline-sm" title="Hide calendar and expand records">Hide</button>
               </div>
             </div>
 
@@ -165,8 +176,11 @@
               </div>
               <div class="queue-controls">
                 <div class="queue-action-buttons">
-                  <button type="button" id="openUploadBtn" class="btn-primary-sm">+ Upload File (Walk-In)</button>
-                  <button type="button" id="openWhatsappBtn" class="btn-whatsapp-sm">📱 WhatsApp Sync</button>
+                  <button type="button" id="toggleCalendarBtn" class="btn-outline-sm" aria-expanded="false">📅 Calendar</button>
+                  <button type="button" id="openUploadBtn" class="btn-primary-sm">+ Upload File</button>
+                  <button type="button" id="openScannerBtn" class="btn-outline-sm">🖨️ Scanner</button>
+                  <button type="button" id="openWatchFolderBtn" class="btn-outline-sm">📂 Auto Folder</button>
+                  <button type="button" id="openWhatsappBtn" class="btn-whatsapp-sm">📱 WhatsApp</button>
                 </div>
                 <div class="segmented" role="group" aria-label="Date scope">
                   <button type="button" id="scopeAllDatesBtn" class="filter-btn active" data-date-scope="all">All Dates</button>
@@ -180,6 +194,30 @@
                 </div>
               </div>
             </div>
+
+            <!-- File Sources Filter Bar -->
+            <div id="fileSourcesBar" class="sources-bar" role="tablist" aria-label="File sources">
+              <button type="button" class="source-tab active" data-source-filter="all" role="tab">
+                All Sources <span id="srcCountAll" class="source-count">0</span>
+              </button>
+              <button type="button" class="source-tab" data-source-filter="chitti" role="tab">
+                ChittiDukan Service <span id="srcCountChitti" class="source-count">0</span>
+              </button>
+              <button type="button" class="source-tab" data-source-filter="manual" role="tab">
+                Manual Upload <span id="srcCountManual" class="source-count">0</span>
+              </button>
+              <button type="button" class="source-tab" data-source-filter="scanner" role="tab">
+                Scanning Machines <span id="srcCountScanner" class="source-count">0</span>
+              </button>
+              <button type="button" class="source-tab" data-source-filter="whatsapp" role="tab">
+                WhatsApp API <span id="srcCountWhatsapp" class="source-count">0</span>
+              </button>
+              <button type="button" class="source-tab" data-source-filter="watch_folder" role="tab">
+                Auto-Load Folder <span id="srcCountWatchFolder" class="source-count">0</span>
+              </button>
+            </div>
+
+            <div id="sourceContextBar" class="source-context-bar hidden"></div>
 
             <!-- WhatsApp & Walk-In Quick Paste / Drop Bar -->
             <div id="whatsappQuickBar" class="whatsapp-quick-bar">
@@ -334,8 +372,10 @@
             <label class="field">
               <span>Source</span>
               <select id="uploadSource" class="select-field">
-                <option value="walkin">Walk-in / Pendrive</option>
-                <option value="whatsapp">WhatsApp</option>
+                <option value="manual">Manual Upload (Walk-in / Pendrive)</option>
+                <option value="scanner">Scanning Machine</option>
+                <option value="whatsapp">WhatsApp API</option>
+                <option value="watch_folder">Auto-Load Folder</option>
                 <option value="email">Email / Bluetooth</option>
               </select>
             </label>
@@ -603,6 +643,125 @@
           <div class="modal-foot">
             <button type="button" id="cancelPrinterModalBtn" class="btn-outline">Cancel</button>
             <button type="submit" class="btn-primary">Add Printer</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Scanning Machines Modal -->
+    <div id="scannerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-medium">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title">🖨️ Scanning Machines</div>
+            <div class="muted-meta">Detect connected scanners and capture pages straight into the print queue</div>
+          </div>
+          <button type="button" id="closeScannerModalBtn" class="btn-icon" aria-label="Close modal">&times;</button>
+        </div>
+
+        <form id="scannerForm" class="upload-form">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <span class="muted-meta" style="font-weight:700;">Connected Scanners:</span>
+            <button type="button" id="scanScannersBtn" class="btn-outline-sm">🔍 Detect Scanners</button>
+          </div>
+          <div id="detectedScannersList" class="scanned-printers-list">
+            <div class="muted-meta">Click "Detect Scanners" to check USB/system scanning machines on this host.</div>
+          </div>
+
+          <div class="specs-grid">
+            <label class="field">
+              <span>Scanner Device</span>
+              <select id="scannerDeviceSelect" class="select-field">
+                <option value="">Default System Scanner</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Scan Color Mode</span>
+              <select id="scannerColorMode" class="select-field">
+                <option value="color">Colour</option>
+                <option value="bw">Black &amp; White (Grayscale)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Copies to Print</span>
+              <input type="number" id="scannerCopies" min="1" max="1000" value="1" />
+            </label>
+            <label class="field">
+              <span>Sides</span>
+              <select id="scannerSideMode" class="select-field">
+                <option value="single">Single Sided</option>
+                <option value="double">Double Sided</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="scannerError" class="alert-error hidden"></div>
+
+          <div class="modal-foot">
+            <button type="button" id="importScanFileBtn" class="btn-outline">Import Scanned File</button>
+            <div class="foot-actions">
+              <button type="button" id="captureScanQueueBtn" class="btn-outline">Scan to Queue</button>
+              <button type="submit" id="captureScanPrintBtn" class="btn-primary">Scan &amp; Print Now</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Auto-Load Folder Modal -->
+    <div id="watchFolderModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-medium">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title">📂 Auto-Load Files from Folder</div>
+            <div class="muted-meta">Automatically watch a local folder and load new PDF/image/text files into the queue</div>
+          </div>
+          <button type="button" id="closeWatchFolderModalBtn" class="btn-icon" aria-label="Close modal">&times;</button>
+        </div>
+
+        <form id="watchFolderForm" class="upload-form">
+          <label class="field">
+            <span>Folder Path on This Machine</span>
+            <input type="text" id="watchFolderPathInput" placeholder="e.g. C:\PrintDrop or /home/shop/print-drop" />
+          </label>
+
+          <div class="specs-grid">
+            <label class="field">
+              <span>Auto-Load Status</span>
+              <select id="watchFolderEnabledSelect" class="select-field">
+                <option value="false">Paused</option>
+                <option value="true">Active (Check every 4s)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>On New File</span>
+              <select id="watchFolderAutoPrintSelect" class="select-field">
+                <option value="false">Add to Queue for Review</option>
+                <option value="true">Auto-Print Immediately</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Default Color Mode</span>
+              <select id="watchFolderColorSelect" class="select-field">
+                <option value="bw">Black &amp; White (B&amp;W)</option>
+                <option value="color">Colour</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Default Copies</span>
+              <input type="number" id="watchFolderCopiesInput" min="1" max="1000" value="1" />
+            </label>
+          </div>
+
+          <div id="watchFolderStatusText" class="muted-meta">Supports .pdf, .png, .jpg, .jpeg, .webp, .txt files.</div>
+          <div id="watchFolderError" class="alert-error hidden"></div>
+
+          <div class="modal-foot">
+            <button type="button" id="scanWatchFolderNowBtn" class="btn-outline">Check Folder Now</button>
+            <div class="foot-actions">
+              <button type="button" id="cancelWatchFolderBtn" class="btn-outline">Cancel</button>
+              <button type="submit" id="saveWatchFolderBtn" class="btn-primary">Save Settings</button>
+            </div>
           </div>
         </form>
       </div>

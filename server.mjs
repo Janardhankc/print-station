@@ -15,6 +15,17 @@ const SPOOL_DIR = path.resolve(os.tmpdir(), 'chittidukan-print-spool');
 const UPLOADS_DIR = path.resolve(SPOOL_DIR, 'uploads');
 const LOCAL_JOBS_FILE = path.resolve(SPOOL_DIR, 'local-jobs.json');
 const PRINTERS_FILE = path.resolve(SPOOL_DIR, 'printers.json');
+const SOURCES_CONFIG_FILE = path.resolve(SPOOL_DIR, 'sources-config.json');
+
+const WATCH_EXTENSIONS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.txt']);
+const WATCH_MIME_BY_EXT = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.txt': 'text/plain; charset=utf-8',
+};
 
 const PORT = Number(process.env.PORT || 4321);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -51,6 +62,20 @@ const state = {
   lastPollAt: null,
   lastPrinterScan: null,
   lastError: null,
+  watchFolder: {
+    enabled: false,
+    dirPath: process.env.WATCH_DIR || '',
+    autoPrint: false,
+    colorMode: 'bw',
+    sideMode: 'single',
+    copies: 1,
+    lastScanAt: null,
+    lastImportedCount: 0,
+    lastError: null,
+  },
+  seenWatchFiles: {},
+  scanners: [],
+  lastScannerScan: null,
 };
 
 async function initLocalStore() {
@@ -70,8 +95,47 @@ async function initLocalStore() {
         state.customPrinters = parsedPrinters;
       }
     }
+    if (fs.existsSync(SOURCES_CONFIG_FILE)) {
+      const rawSources = await fsp.readFile(SOURCES_CONFIG_FILE, 'utf8');
+      const parsedSources = JSON.parse(rawSources);
+      if (parsedSources?.watchFolder && typeof parsedSources.watchFolder === 'object') {
+        state.watchFolder = {
+          ...state.watchFolder,
+          ...parsedSources.watchFolder,
+          copies: Math.max(1, Number(parsedSources.watchFolder.copies) || 1),
+          colorMode: parsedSources.watchFolder.colorMode === 'color' ? 'color' : 'bw',
+          sideMode: parsedSources.watchFolder.sideMode === 'double' ? 'double' : 'single',
+          enabled: Boolean(parsedSources.watchFolder.enabled),
+          autoPrint: Boolean(parsedSources.watchFolder.autoPrint),
+          dirPath: String(parsedSources.watchFolder.dirPath || '').trim(),
+        };
+      }
+      if (parsedSources?.seenWatchFiles && typeof parsedSources.seenWatchFiles === 'object') {
+        state.seenWatchFiles = parsedSources.seenWatchFiles;
+      }
+    }
   } catch (err) {
     console.warn('Could not initialize local store:', err.message);
+  }
+}
+
+async function persistSourcesConfig() {
+  try {
+    await fsp.mkdir(SPOOL_DIR, { recursive: true });
+    await fsp.writeFile(
+      SOURCES_CONFIG_FILE,
+      JSON.stringify(
+        {
+          watchFolder: state.watchFolder,
+          seenWatchFiles: state.seenWatchFiles,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+  } catch (err) {
+    console.warn('Could not persist sources config:', err.message);
   }
 }
 
@@ -94,6 +158,8 @@ async function persistPrinters() {
 }
 
 let pollTimer = null;
+let watchFolderTimer = null;
+let watchScanning = false;
 let autoProcessing = false;
 const failedAutoJobIds = new Set();
 const cookieJar = new Map();
@@ -1614,6 +1680,589 @@ function startPollingLoop() {
   }, POLL_INTERVAL_MS);
 }
 
+function addUniqueScanner(list, scanner) {
+  const keyId = String(scanner?.id || '').trim().toLowerCase();
+  const keyName = String(scanner?.name || '').trim().toLowerCase();
+  if (!keyId && !keyName) return;
+  const exists = list.some(
+    (s) =>
+      (keyId && String(s.id || '').trim().toLowerCase() === keyId) ||
+      (keyName && String(s.name || '').trim().toLowerCase() === keyName),
+  );
+  if (!exists) {
+    list.push(scanner);
+  }
+}
+
+async function probeLanScanners() {
+  const subnets = getLocalIpv4Subnets();
+  const found = [];
+  if (subnets.length === 0) {
+    return { scanners: [], subnetsChecked: 0 };
+  }
+
+  const PORTS = [
+    { port: 6566, proto: 'sane', label: 'SANE Network Scanner (6566)' },
+    { port: 5357, proto: 'wsd', label: 'WSD / AirScan Host (5357)' },
+  ];
+
+  const targets = [];
+  for (const sub of subnets) {
+    for (let i = 1; i <= 254; i++) {
+      const ip = `${sub.prefix}.${i}`;
+      if (ip === sub.selfIp) continue;
+      targets.push(ip);
+    }
+  }
+
+  const BATCH_SIZE = 48;
+  for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+    const batch = targets.slice(i, i + BATCH_SIZE);
+    const checks = batch.map(async (ip) => {
+      for (const p of PORTS) {
+        const open = await checkTcpPort(ip, p.port, 180);
+        if (open) {
+          addUniqueScanner(found, {
+            id: `${p.proto}://${ip}:${p.port}`,
+            name: `Network Scanner (${ip})`,
+            sourceLabel: p.label,
+            kind: 'os',
+          });
+          break;
+        }
+      }
+    });
+    await Promise.all(checks);
+  }
+
+  return { scanners: found, subnetsChecked: subnets.length };
+}
+
+async function scanSystemScanners() {
+  const scanners = [];
+  const methodsTried = [];
+  const platform = process.platform;
+  const scannerKeywordRegex = /\b(scan|scanner|mfp|all-in-one|deskjet|laserjet|officejet|ecotank|pixma|maxify|workcentre|versalink|imagerunner|dcp-|mfc-|fujitsu|scansnap|kodak|plustek|xerox|epson|canon|brother|ricoh|kyocera|pantum)\b/i;
+
+  if (platform === 'win32') {
+    // 1. Windows WIA COM DeviceManager
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "$dm = New-Object -ComObject WIA.DeviceManager; $dm.DeviceInfos | Where-Object { $_.Type -eq 1 } | ForEach-Object { [PSCustomObject]@{ Id = $_.DeviceID; Name = $_.Properties.Item('Name').Value } } | ConvertTo-Json -Compress",
+        ],
+        { shell: false, timeout: 6000 },
+      );
+      const raw = String(stdout || '').trim();
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const id = String(item?.Id || '').trim();
+          const name = String(item?.Name || id || '').trim();
+          if (!name) continue;
+          addUniqueScanner(scanners, { id: id || name, name, sourceLabel: 'Windows WIA Scanner', kind: 'os' });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'Windows WIA', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'Windows WIA', status: 'unavailable', count: 0 });
+    }
+
+    // 2. Windows PnP Image Class (USB/network scanners even before WIA queue)
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-PnpDevice -Class Image -Status OK | Select-Object FriendlyName,InstanceId | ConvertTo-Json -Compress',
+        ],
+        { shell: false, timeout: 5500 },
+      );
+      const raw = String(stdout || '').trim();
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.FriendlyName || '').trim();
+          if (!name) continue;
+          addUniqueScanner(scanners, {
+            id: String(item?.InstanceId || name).trim(),
+            name,
+            sourceLabel: 'Windows PnP Image',
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'PnP Image Class', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'PnP Image Class', status: 'unavailable', count: 0 });
+    }
+
+    // 3. Windows CIM Win32_PnPEntity fallback
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPClass -eq 'Image' -or $_.Name -match 'Scanner|Scan|MFP' } | Select-Object Name,DeviceID | ConvertTo-Json -Compress",
+        ],
+        { shell: false, timeout: 5500 },
+      );
+      const raw = String(stdout || '').trim();
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.Name || '').trim();
+          if (!name) continue;
+          addUniqueScanner(scanners, {
+            id: String(item?.DeviceID || name).trim(),
+            name,
+            sourceLabel: 'Windows WMI/CIM',
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'CIM Win32_PnPEntity', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'CIM Win32_PnPEntity', status: 'unavailable', count: 0 });
+    }
+
+    // 4. Windows USB/MFP keyword devices
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-PnpDevice -Class USB -Status OK | Select-Object FriendlyName,InstanceId | ConvertTo-Json -Compress',
+        ],
+        { shell: false, timeout: 5000 },
+      );
+      const raw = String(stdout || '').trim();
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          const name = String(item?.FriendlyName || '').trim();
+          if (!name || !scannerKeywordRegex.test(name)) continue;
+          addUniqueScanner(scanners, {
+            id: String(item?.InstanceId || name).trim(),
+            name,
+            sourceLabel: 'Windows USB Scanner/MFP',
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'PnP USB Devices', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'PnP USB Devices', status: 'unavailable', count: 0 });
+    }
+  } else {
+    // 1. SANE scanimage -L (Linux / macOS)
+    try {
+      const { stdout } = await execFileAsync('scanimage', ['-L'], {
+        shell: false,
+        timeout: 6000,
+      });
+      let count = 0;
+      for (const line of String(stdout || '').split(/\r?\n/)) {
+        const m = line.match(/device\s+`([^']+)'\s+is\s+a\s+(.+)$/i);
+        if (m && m[1]) {
+          addUniqueScanner(scanners, {
+            id: m[1].trim(),
+            name: String(m[2] || m[1]).trim(),
+            sourceLabel: 'SANE (scanimage)',
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'SANE (scanimage -L)', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'SANE (scanimage -L)', status: 'unavailable', count: 0 });
+    }
+
+    // 2. sane-airscan (eSCL / AirScan / WSD Wi-Fi scanners)
+    try {
+      const { stdout } = await execFileAsync('airscan-discover', [], {
+        shell: false,
+        timeout: 4500,
+      });
+      let count = 0;
+      for (const line of String(stdout || '').split(/\r?\n/)) {
+        const m = line.match(/^\s*([^=]+?)\s*=\s*(.+)$/);
+        if (m && m[1] && m[2]) {
+          addUniqueScanner(scanners, {
+            id: m[2].trim(),
+            name: m[1].trim(),
+            sourceLabel: 'AirScan / eSCL / WSD',
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'AirScan (airscan-discover)', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'AirScan (airscan-discover)', status: 'unavailable', count: 0 });
+    }
+
+    // 3. mDNS / Bonjour eSCL via ippfind (_uscan._tcp & _uscans._tcp)
+    try {
+      let count = 0;
+      for (const svc of ['_uscan._tcp', '_uscans._tcp']) {
+        const { stdout } = await execFileAsync('ippfind', [svc], {
+          shell: false,
+          timeout: 3000,
+        }).catch(() => ({ stdout: '' }));
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          const uri = line.trim();
+          if (!/^https?:\/\//i.test(uri) && !/^ipps?:\/\//i.test(uri)) continue;
+          const host = uri.replace(/^[a-z]+:\/\//i, '').split(/[/:]/)[0] || uri;
+          addUniqueScanner(scanners, {
+            id: uri,
+            name: `eSCL / AirScan (${host})`,
+            sourceLabel: `mDNS (${svc})`,
+            kind: 'os',
+          });
+          count++;
+        }
+      }
+      methodsTried.push({ name: 'mDNS AirScan (ippfind)', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'mDNS AirScan (ippfind)', status: 'unavailable', count: 0 });
+    }
+
+    // 4. avahi-browse eSCL scanners
+    try {
+      const { stdout } = await execFileAsync('avahi-browse', ['-rt', '_uscan._tcp'], {
+        shell: false,
+        timeout: 3500,
+      });
+      let count = 0;
+      for (const line of String(stdout || '').split(/\r?\n/)) {
+        if (!/^=\s+/.test(line)) continue;
+        const parts = line.split(/\s+/);
+        const name = parts.slice(3, -1).join(' ').trim();
+        if (!name) continue;
+        addUniqueScanner(scanners, {
+          id: `avahi:${name.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`,
+          name,
+          sourceLabel: 'Avahi / mDNS (_uscan._tcp)',
+          kind: 'os',
+        });
+        count++;
+      }
+      methodsTried.push({ name: 'Avahi (_uscan._tcp)', status: count > 0 ? 'found' : 'none', count });
+    } catch {
+      methodsTried.push({ name: 'Avahi (_uscan._tcp)', status: 'unavailable', count: 0 });
+    }
+
+    // 5. macOS system_profiler (USB + MFP printers with scan capability)
+    if (platform === 'darwin') {
+      try {
+        const { stdout } = await execFileAsync('system_profiler', ['SPUSBDataType', '-json'], {
+          shell: false,
+          timeout: 5000,
+        });
+        const text = String(stdout || '');
+        const foundNames = [];
+        for (const match of text.matchAll(/"_name"\s*:\s*"([^"]+)"/gi)) {
+          const val = match[1];
+          if (val && scannerKeywordRegex.test(val) && !foundNames.includes(val)) {
+            foundNames.push(val);
+          }
+        }
+        for (const name of foundNames) {
+          addUniqueScanner(scanners, {
+            id: `usb-scanner:${name.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`,
+            name,
+            sourceLabel: 'macOS USB Scanner/MFP',
+            kind: 'os',
+          });
+        }
+        methodsTried.push({ name: 'macOS USB Data', status: foundNames.length > 0 ? 'found' : 'none', count: foundNames.length });
+      } catch {
+        methodsTried.push({ name: 'macOS USB Data', status: 'unavailable', count: 0 });
+      }
+    }
+
+    // 6. Linux USB scanner device nodes (/dev/usb/scanner*)
+    if (platform === 'linux') {
+      let devCount = 0;
+      for (const dir of ['/dev/usb', '/dev']) {
+        try {
+          const entries = await fsp.readdir(dir);
+          for (const entry of entries) {
+            if (!/^scanner\d*$/i.test(entry)) continue;
+            const fullPath = path.join(dir, entry);
+            addUniqueScanner(scanners, {
+              id: fullPath,
+              name: `Direct USB Scanner (${fullPath})`,
+              sourceLabel: 'USB Device Node',
+              kind: 'os',
+            });
+            devCount++;
+          }
+        } catch {
+          // directory does not exist
+        }
+      }
+      methodsTried.push({ name: 'USB Nodes (/dev/usb/scanner*)', status: devCount > 0 ? 'found' : 'none', count: devCount });
+
+      // 7. Linux lsusb scanner/MFP detection
+      try {
+        const { stdout } = await execFileAsync('lsusb', [], {
+          shell: false,
+          timeout: 3000,
+        });
+        let usbCount = 0;
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          if (!scannerKeywordRegex.test(line)) continue;
+          const desc = line.replace(/^Bus\s+\d+\s+Device\s+\d+:\s+ID\s+\S+\s*/i, '').trim();
+          const usbIdMatch = line.match(/ID\s+([0-9a-f:]+)/i);
+          const id = usbIdMatch ? `usb:${usbIdMatch[1]}` : desc;
+          addUniqueScanner(scanners, {
+            id,
+            name: desc || 'USB Scanner Device',
+            sourceLabel: 'USB Bus (lsusb)',
+            kind: 'os',
+          });
+          usbCount++;
+        }
+        methodsTried.push({ name: 'USB Bus (lsusb)', status: usbCount > 0 ? 'found' : 'none', count: usbCount });
+      } catch {
+        methodsTried.push({ name: 'USB Bus (lsusb)', status: 'unavailable', count: 0 });
+      }
+    }
+  }
+
+  // 8. Cross-platform LAN TCP probe (6566 SANE net, 5357 WSD)
+  try {
+    const lan = await probeLanScanners();
+    for (const s of lan.scanners) {
+      addUniqueScanner(scanners, s);
+    }
+    methodsTried.push({
+      name: 'LAN Scan (6566/5357)',
+      status: lan.scanners.length > 0 ? 'found' : 'none',
+      count: lan.scanners.length,
+      detail: lan.subnetsChecked === 0 ? 'no LAN subnet' : `${lan.subnetsChecked} subnet(s)`,
+    });
+  } catch {
+    methodsTried.push({ name: 'LAN Scan (6566/5357)', status: 'unavailable', count: 0 });
+  }
+
+  const anyAvailable = methodsTried.some((m) => m.status !== 'unavailable');
+  const status = scanners.length > 0 ? 'ok' : anyAvailable ? 'none_found' : 'unavailable';
+  const message =
+    scanners.length > 0
+      ? `Found ${scanners.length} scanner machine(s) across system and network checks.`
+      : status === 'unavailable'
+        ? 'No scanner service (SANE / WIA / AirScan) is available on the host running this server. You can import a scanned image or PDF below, or run Smart Print Station locally on your shop PC.'
+        : 'No connected scanning machines were detected on this machine.';
+
+  state.scanners = scanners;
+  state.lastScannerScan = {
+    platform,
+    methodsTried,
+    status,
+    message,
+    count: scanners.length,
+    checkedAt: new Date().toISOString(),
+  };
+
+  return { scanners, platform, methodsTried, status, message };
+}
+
+async function captureFromScanner({ deviceId, colorMode = 'color', copies = 1, sideMode = 'single', pageSize = 'A4', printNow = false, targetPrinterId = '' }) {
+  if (process.platform === 'win32') {
+    throw new Error('Direct WIA capture is supported via Windows Scan or importing the saved scan file. Please scan using your scanner app into the Auto-Load Folder or import the scanned file here.');
+  }
+
+  await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+  const fileName = `Scan_${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
+  const targetFilePath = path.resolve(UPLOADS_DIR, `scanner-${Date.now()}-${fileName}`);
+  const modeArg = colorMode === 'color' ? 'Color' : 'Gray';
+  const args = ['--format=png', `--mode=${modeArg}`, `--output-file=${targetFilePath}`];
+  if (deviceId) {
+    args.unshift(`--device-name=${deviceId}`);
+  }
+
+  await execFileAsync('scanimage', args, { shell: false, timeout: 45000 });
+  const stat = await fsp.stat(targetFilePath);
+  const newJob = {
+    record_type: 'local',
+    source: 'scanner',
+    job_id: `scanner-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+    job_number: `SCN-${String(Date.now()).slice(-4)}`,
+    file_name: fileName,
+    file_size: stat.size,
+    file_path: targetFilePath,
+    mime_type: 'image/png',
+    copies: Math.max(1, Number(copies) || 1),
+    color_mode: colorMode === 'color' ? 'color' : 'bw',
+    side_mode: sideMode === 'double' ? 'double' : 'single',
+    page_size: pageSize || 'A4',
+    status: 'pending',
+    created_at: new Date().toISOString(),
+    customer_name: 'Scanning Machine',
+    customer_phone: '',
+    payment_amount: 0,
+    payment_status: 'unpaid',
+    payment_method: 'cash',
+    notes: deviceId ? `Scanned from ${deviceId}` : 'Scanned from connected scanner',
+  };
+
+  state.localJobs.unshift(newJob);
+  await persistLocalJobs();
+  if (state.connected && state.selectedShopId) {
+    state.jobs.unshift(newJob);
+  }
+  pushActivity('info', newJob.job_number, `Scanned document captured: ${fileName}`);
+
+  if (printNow) {
+    const spoolResult = await spoolFileToPrinter(targetFilePath, newJob, targetPrinterId || undefined);
+    newJob.status = 'ready';
+    await persistLocalJobs();
+    pushActivity('success', newJob.job_number, `${newJob.file_name} — ${spoolResult.detail}`);
+  }
+
+  return newJob;
+}
+
+async function scanWatchFolder(force = false) {
+  if (watchScanning) return { ok: true, importedCount: 0, skipped: true };
+  const cfg = state.watchFolder;
+  const dirPath = String(cfg.dirPath || '').trim();
+  if ((!cfg.enabled && !force) || !dirPath) {
+    return { ok: true, importedCount: 0, message: dirPath ? 'Watch folder is disabled' : 'No folder path configured' };
+  }
+
+  watchScanning = true;
+  let importedCount = 0;
+  try {
+    const resolvedDir = path.resolve(dirPath);
+    const stat = await fsp.stat(resolvedDir);
+    if (!stat.isDirectory()) {
+      cfg.lastError = 'Configured path is not a folder.';
+      cfg.lastScanAt = new Date().toISOString();
+      return { ok: false, importedCount: 0, error: cfg.lastError };
+    }
+
+    const entries = await fsp.readdir(resolvedDir, { withFileTypes: true });
+    const imported = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!WATCH_EXTENSIONS.has(ext)) continue;
+
+      const srcPath = path.join(resolvedDir, entry.name);
+      let fileStat;
+      try {
+        fileStat = await fsp.stat(srcPath);
+      } catch {
+        continue;
+      }
+      if (!fileStat.isFile() || fileStat.size === 0) continue;
+
+      const fingerprint = `${fileStat.size}:${Math.floor(fileStat.mtimeMs)}`;
+      const seenKey = srcPath;
+      if (state.seenWatchFiles[seenKey] === fingerprint) continue;
+
+      await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+      const safeName = `watch-${Date.now()}-${sanitizeFileName(entry.name)}`;
+      const targetFilePath = path.resolve(UPLOADS_DIR, safeName);
+      await fsp.copyFile(srcPath, targetFilePath);
+
+      const newJob = {
+        record_type: 'local',
+        source: 'watch_folder',
+        job_id: `watch-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        job_number: `DIR-${String(Date.now()).slice(-4)}`,
+        file_name: entry.name,
+        file_size: fileStat.size,
+        file_path: targetFilePath,
+        mime_type: WATCH_MIME_BY_EXT[ext] || 'application/octet-stream',
+        copies: Math.max(1, Number(cfg.copies) || 1),
+        color_mode: cfg.colorMode === 'color' ? 'color' : 'bw',
+        side_mode: cfg.sideMode === 'double' ? 'double' : 'single',
+        page_size: 'A4',
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        customer_name: 'Auto-Load Folder',
+        customer_phone: '',
+        payment_amount: 0,
+        payment_status: 'unpaid',
+        payment_method: 'cash',
+        notes: `Auto-loaded from ${resolvedDir}`,
+      };
+
+      state.seenWatchFiles[seenKey] = fingerprint;
+      state.localJobs.unshift(newJob);
+      if (state.connected && state.selectedShopId) {
+        state.jobs.unshift(newJob);
+      }
+      pushActivity('info', newJob.job_number, `Auto-loaded from folder: ${entry.name}`);
+
+      if (cfg.autoPrint) {
+        try {
+          const spoolResult = await spoolFileToPrinter(targetFilePath, newJob);
+          newJob.status = 'ready';
+          pushActivity('success', newJob.job_number, `${newJob.file_name} — ${spoolResult.detail}`);
+        } catch (printErr) {
+          pushActivity('error', newJob.job_number, `Auto-print failed: ${printErr instanceof Error ? printErr.message : String(printErr)}`);
+        }
+      }
+
+      imported.push(newJob.job_id);
+      importedCount += 1;
+    }
+
+    cfg.lastScanAt = new Date().toISOString();
+    cfg.lastImportedCount = importedCount;
+    cfg.lastError = null;
+    if (importedCount > 0) {
+      await persistLocalJobs();
+      await persistSourcesConfig();
+    }
+    return { ok: true, importedCount, imported };
+  } catch (err) {
+    cfg.lastError = err instanceof Error ? err.message : 'Could not read watched folder';
+    cfg.lastScanAt = new Date().toISOString();
+    return { ok: false, importedCount: 0, error: cfg.lastError };
+  } finally {
+    watchScanning = false;
+  }
+}
+
+function startWatchFolderLoop() {
+  if (watchFolderTimer) clearInterval(watchFolderTimer);
+  watchFolderTimer = setInterval(() => {
+    if (state.watchFolder.enabled && state.watchFolder.dirPath) {
+      void scanWatchFolder(false);
+    }
+  }, POLL_INTERVAL_MS);
+}
+
 async function handleApiRequest(req, res, pathname) {
   if (req.method === 'GET' && pathname === '/api/state') {
     const allJobs = state.connected && state.selectedShopId
@@ -1642,6 +2291,12 @@ async function handleApiRequest(req, res, pathname) {
         webhookPath: '/api/whatsapp/webhook',
         incomingPath: '/api/whatsapp/incoming',
       },
+      watchFolder: {
+        ...state.watchFolder,
+        trackedCount: Object.keys(state.seenWatchFiles || {}).length,
+      },
+      scanners: state.scanners,
+      lastScannerScan: state.lastScannerScan,
       jobs: attachPrinterRouting(allJobs),
       activePipeline: state.activePipeline,
       recentActivity: state.recentActivity,
@@ -1847,11 +2502,95 @@ async function handleApiRequest(req, res, pathname) {
     return;
   }
 
+  if (req.method === 'GET' && pathname === '/api/watch-folder') {
+    sendJson(res, 200, {
+      ok: true,
+      watchFolder: {
+        ...state.watchFolder,
+        trackedCount: Object.keys(state.seenWatchFiles || {}).length,
+      },
+    });
+    return;
+  }
+
+  if (req.method === 'PATCH' && pathname === '/api/watch-folder') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    if (body.dirPath !== undefined) state.watchFolder.dirPath = String(body.dirPath || '').trim();
+    if (body.enabled !== undefined) state.watchFolder.enabled = Boolean(body.enabled);
+    if (body.autoPrint !== undefined) state.watchFolder.autoPrint = Boolean(body.autoPrint);
+    if (body.colorMode !== undefined) state.watchFolder.colorMode = body.colorMode === 'color' ? 'color' : 'bw';
+    if (body.sideMode !== undefined) state.watchFolder.sideMode = body.sideMode === 'double' ? 'double' : 'single';
+    if (body.copies !== undefined) state.watchFolder.copies = Math.max(1, Math.min(1000, Number(body.copies) || 1));
+    state.watchFolder.lastError = null;
+    await persistSourcesConfig();
+    if (state.watchFolder.enabled && state.watchFolder.dirPath) {
+      await scanWatchFolder(true);
+    }
+    pushActivity(
+      'info',
+      'FOLDER',
+      state.watchFolder.enabled
+        ? `Auto-load folder enabled: ${state.watchFolder.dirPath || '(no path set)'}`
+        : 'Auto-load folder paused',
+    );
+    sendJson(res, 200, {
+      ok: true,
+      watchFolder: {
+        ...state.watchFolder,
+        trackedCount: Object.keys(state.seenWatchFiles || {}).length,
+      },
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/watch-folder/scan-now') {
+    const result = await scanWatchFolder(true);
+    sendJson(res, result.ok ? 200 : 400, {
+      ...result,
+      watchFolder: {
+        ...state.watchFolder,
+        trackedCount: Object.keys(state.seenWatchFiles || {}).length,
+      },
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/scanners/scan') {
+    const scan = await scanSystemScanners();
+    sendJson(res, 200, { ok: true, ...scan });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/scanners/capture') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    try {
+      const job = await captureFromScanner({
+        deviceId: String(body.deviceId || '').trim(),
+        colorMode: body.colorMode === 'bw' ? 'bw' : 'color',
+        copies: Math.max(1, Number(body.copies) || 1),
+        sideMode: body.sideMode === 'double' ? 'double' : 'single',
+        pageSize: String(body.pageSize || 'A4'),
+        printNow: Boolean(body.printNow),
+        targetPrinterId: String(body.targetPrinterId || '').trim(),
+      });
+      sendJson(res, 200, { ok: true, job });
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : 'Unable to capture scan from scanner machine' });
+    }
+    return;
+  }
+
   if (req.method === 'POST' && (pathname === '/api/upload' || pathname === '/api/whatsapp/incoming')) {
     const body = await readJsonBody(req);
-    const isWa = pathname === '/api/whatsapp/incoming' || body.source === 'whatsapp';
-    const source = isWa ? 'whatsapp' : 'manual';
-    const rawFileName = body.fileName || (isWa ? 'WhatsApp_Document.pdf' : 'Walkin_Document.pdf');
+    const rawSource = String(body.source || '').trim().toLowerCase();
+    const isWa = pathname === '/api/whatsapp/incoming' || rawSource === 'whatsapp';
+    const allowedSources = new Set(['manual', 'walkin', 'whatsapp', 'scanner', 'watch_folder', 'email']);
+    const source = isWa
+      ? 'whatsapp'
+      : allowedSources.has(rawSource)
+        ? (rawSource === 'walkin' ? 'manual' : rawSource)
+        : 'manual';
+    const rawFileName = body.fileName || (isWa ? 'WhatsApp_Document.pdf' : source === 'scanner' ? 'Scanned_Document.png' : 'Walkin_Document.pdf');
     const mimeType = body.mimeType || (rawFileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
 
     let fileBuffer;
@@ -1889,15 +2628,24 @@ async function handleApiRequest(req, res, pathname) {
 
     const sideMode = body.side_mode === 'double' ? 'double' : 'single';
     const pageSize = body.page_size || 'A4';
-    const customerName = String(body.customer_name || body.senderName || (isWa ? 'WhatsApp Customer' : 'Walk-in Customer')).trim();
+    const defaultCustomer =
+      source === 'whatsapp'
+        ? 'WhatsApp Customer'
+        : source === 'scanner'
+          ? 'Scanning Machine'
+          : source === 'watch_folder'
+            ? 'Auto-Load Folder'
+            : 'Walk-in Customer';
+    const customerName = String(body.customer_name || body.senderName || defaultCustomer).trim();
     const customerPhone = String(body.customer_phone || body.from || body.phone || '').trim();
     const paymentAmount = Number(body.payment_amount || body.amount) || 0;
+    const prefix = source === 'whatsapp' ? 'WA' : source === 'scanner' ? 'SCN' : source === 'watch_folder' ? 'DIR' : 'WALK';
 
     const newJob = {
       record_type: 'local',
       source,
       job_id: `${source}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
-      job_number: isWa ? `WA-${String(Date.now()).slice(-4)}` : `WALK-${String(Date.now()).slice(-4)}`,
+      job_number: `${prefix}-${String(Date.now()).slice(-4)}`,
       file_name: rawFileName,
       file_size: fileBuffer.length,
       file_path: targetFilePath,
@@ -2040,7 +2788,7 @@ async function handleApiRequest(req, res, pathname) {
     const targetPath = path.resolve(SPOOL_DIR, `test-page-${Date.now()}.txt`);
     const testContent = [
       '==================================================',
-      '      ChittiDukan Print Station Test Page',
+      '      Smart Print Station Test Page',
       '==================================================',
       `Printer:   ${printerId}`,
       `Routing:   ${colorMode === 'color' ? 'COLOUR PRINTER' : 'BLACK & WHITE (B&W) PRINTER'}`,
@@ -2475,9 +3223,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   (async () => {
     await initLocalStore();
     await detectPrinters();
+    startWatchFolderLoop();
     const server = createPrintStationServer();
     server.listen(PORT, HOST, () => {
-      console.log(`ChittiDukan Print Station running at http://${HOST}:${PORT}`);
+      console.log(`Smart Print Station running at http://${HOST}:${PORT}`);
     });
   })().catch((err) => {
     console.error('Failed to start Print Station:', err);

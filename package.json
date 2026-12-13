@@ -1,8 +1,8 @@
 {
-  "name": "chittidukan-print-station",
+  "name": "smart-print-station",
   "version": "1.0.0",
   "private": true,
-  "description": "Local Store Print Station web app for ChittiDukan Xerox shops with Passport-Calendar UI, Automate/Manual Approval modes, and direct OS printer spooling.",
+  "description": "Smart Print Station — store print & scan console supporting ChittiDukan Service, Manual Upload, Scanning Machines, WhatsApp API, and Auto-Load Folders.",
   "type": "module",
   "main": "server.mjs",
   "engines": {

@@ -2298,6 +2298,125 @@ function startWatchFolderLoop() {
   }, 2500);
 }
 
+let schedulerTimer = null;
+let schedulerRunning = false;
+
+function normalizeScheduleRepeat(val) {
+  const r = String(val || 'none').trim().toLowerCase();
+  if (r === 'daily' || r === 'weekdays' || r === 'weekly') return r;
+  return 'none';
+}
+
+function computeNextScheduleIso(currentIso, repeat) {
+  const base = new Date(currentIso || Date.now());
+  if (Number.isNaN(base.getTime())) return null;
+  const next = new Date(base.getTime());
+  const now = Date.now();
+  do {
+    if (repeat === 'daily') {
+      next.setDate(next.getDate() + 1);
+    } else if (repeat === 'weekdays') {
+      do {
+        next.setDate(next.getDate() + 1);
+      } while (next.getDay() === 0 || next.getDay() === 6);
+    } else if (repeat === 'weekly') {
+      next.setDate(next.getDate() + 7);
+    } else {
+      return null;
+    }
+  } while (next.getTime() <= now);
+  return next.toISOString();
+}
+
+async function runScheduledPrints() {
+  if (schedulerRunning) return;
+  schedulerRunning = true;
+  try {
+    const now = Date.now();
+    const candidates = [];
+    const seen = new Set();
+    for (const j of [...state.localJobs, ...state.jobs]) {
+      const id = String(j?.job_id ?? '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (String(j.status || '').toLowerCase() !== 'scheduled') continue;
+      if (!j.scheduled_at) continue;
+      const dueAt = new Date(j.scheduled_at).getTime();
+      if (!Number.isNaN(dueAt) && dueAt <= now) {
+        candidates.push(j);
+      }
+    }
+
+    let changedLocal = false;
+    for (const job of candidates) {
+      try {
+        let detail = '';
+        if (job.record_type === 'local') {
+          if (!job.file_path || !fs.existsSync(job.file_path)) {
+            throw new Error('Scheduled file is missing on disk');
+          }
+          const spoolRes = await spoolFileToPrinter(job.file_path, job, job.target_printer_id || undefined);
+          detail = spoolRes.detail;
+        } else if (job.record_type === 'order') {
+          const orderRes = await printOrderCustomerFile(job, job.target_printer_id || undefined);
+          detail = orderRes.detail;
+        } else {
+          const printRes = await claimAndPrintJob(job, job.target_printer_id || undefined);
+          detail = printRes.detail || 'Printed scheduled job';
+        }
+
+        const repeat = normalizeScheduleRepeat(job.schedule_repeat);
+        const printedAt = new Date().toISOString();
+        if (repeat !== 'none') {
+          const nextIso = computeNextScheduleIso(job.scheduled_at, repeat);
+          job.scheduled_at = nextIso;
+          job.status = nextIso ? 'scheduled' : 'ready';
+          job.last_printed_at = printedAt;
+          pushActivity('success', job.job_number, `Scheduled print (${repeat}) executed: ${detail}. Next run: ${nextIso ? new Date(nextIso).toLocaleString('en-IN') : 'done'}`);
+        } else {
+          job.status = 'ready';
+          job.last_printed_at = printedAt;
+          pushActivity('success', job.job_number, `Scheduled print executed: ${detail}`);
+        }
+
+        const localIdx = state.localJobs.findIndex((x) => String(x.job_id) === String(job.job_id));
+        if (localIdx >= 0) {
+          state.localJobs[localIdx].status = job.status;
+          state.localJobs[localIdx].scheduled_at = job.scheduled_at;
+          state.localJobs[localIdx].last_printed_at = printedAt;
+          changedLocal = true;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Scheduled print failed';
+        pushActivity('error', job.job_number || 'SCHED', `Scheduled print failed: ${msg}`);
+        // Prevent hammering a failing scheduled job every 10 seconds
+        job.status = 'pending';
+        job.schedule_error = msg;
+        const localIdx = state.localJobs.findIndex((x) => String(x.job_id) === String(job.job_id));
+        if (localIdx >= 0) {
+          state.localJobs[localIdx].status = 'pending';
+          state.localJobs[localIdx].schedule_error = msg;
+          changedLocal = true;
+        }
+      }
+    }
+
+    if (changedLocal) {
+      await persistLocalJobs();
+    }
+  } finally {
+    schedulerRunning = false;
+  }
+}
+
+function startSchedulerLoop() {
+  if (schedulerTimer) clearInterval(schedulerTimer);
+  void runScheduledPrints();
+  schedulerTimer = setInterval(() => {
+    void runScheduledPrints();
+  }, 10000);
+}
+
 async function handleApiRequest(req, res, pathname) {
   if (req.method === 'GET' && pathname === '/api/state') {
     if (state.watchFolder.enabled && state.watchFolder.dirPath) {
@@ -2685,6 +2804,16 @@ async function handleApiRequest(req, res, pathname) {
     const paymentAmount = Number(body.payment_amount || body.amount) || 0;
     const prefix = source === 'whatsapp' ? 'WA' : source === 'scanner' ? 'SCN' : source === 'watch_folder' ? 'DIR' : 'WALK';
 
+    const rawScheduledAt = body.scheduled_at ? String(body.scheduled_at).trim() : '';
+    let scheduledAtIso = null;
+    if (rawScheduledAt) {
+      const parsed = new Date(rawScheduledAt);
+      if (!Number.isNaN(parsed.getTime())) {
+        scheduledAtIso = parsed.toISOString();
+      }
+    }
+    const scheduleRepeat = normalizeScheduleRepeat(body.schedule_repeat);
+
     const newJob = {
       record_type: 'local',
       source,
@@ -2698,7 +2827,9 @@ async function handleApiRequest(req, res, pathname) {
       color_mode: colorMode,
       side_mode: sideMode,
       page_size: pageSize,
-      status: 'pending',
+      status: scheduledAtIso ? 'scheduled' : 'pending',
+      scheduled_at: scheduledAtIso,
+      schedule_repeat: scheduleRepeat,
       created_at: new Date().toISOString(),
       customer_name: customerName,
       customer_phone: customerPhone,
@@ -2710,9 +2841,17 @@ async function handleApiRequest(req, res, pathname) {
 
     state.localJobs.unshift(newJob);
     await persistLocalJobs();
-    pushActivity('info', newJob.job_number, `${isWa ? '📱 WhatsApp' : 'Walk-in'} document received: ${newJob.file_name} (${copies} copies, ${colorMode.toUpperCase()})`);
+    if (scheduledAtIso) {
+      pushActivity(
+        'info',
+        newJob.job_number,
+        `Scheduled print for ${new Date(scheduledAtIso).toLocaleString('en-IN')}${scheduleRepeat !== 'none' ? ` (${scheduleRepeat})` : ''}: ${newJob.file_name}`,
+      );
+    } else {
+      pushActivity('info', newJob.job_number, `${isWa ? '📱 WhatsApp' : 'Walk-in'} document received: ${newJob.file_name} (${copies} copies, ${colorMode.toUpperCase()})`);
+    }
 
-    const shouldPrint = Boolean(body.printNow || (isWa && state.mode === 'automate'));
+    const shouldPrint = !scheduledAtIso && Boolean(body.printNow || (isWa && state.mode === 'automate'));
     if (shouldPrint) {
       try {
         const spoolResult = await spoolFileToPrinter(targetFilePath, newJob, body.target_printer_id);
@@ -2749,6 +2888,23 @@ async function handleApiRequest(req, res, pathname) {
     if (body.notes !== undefined) targetJob.notes = String(body.notes).trim();
     if (body.payment_amount !== undefined) targetJob.payment_amount = Number(body.payment_amount) || 0;
     if (body.target_printer_id !== undefined) targetJob.target_printer_id = String(body.target_printer_id).trim();
+    if (body.scheduled_at !== undefined) {
+      const raw = String(body.scheduled_at || '').trim();
+      if (!raw) {
+        targetJob.scheduled_at = null;
+        if (targetJob.status === 'scheduled') targetJob.status = 'pending';
+      } else {
+        const parsed = new Date(raw);
+        if (!Number.isNaN(parsed.getTime())) {
+          targetJob.scheduled_at = parsed.toISOString();
+          targetJob.status = 'scheduled';
+          delete targetJob.schedule_error;
+        }
+      }
+    }
+    if (body.schedule_repeat !== undefined) {
+      targetJob.schedule_repeat = normalizeScheduleRepeat(body.schedule_repeat);
+    }
 
     const localIdx = state.localJobs.findIndex((j) => String(j.job_id) === String(jobId));
     if (localIdx >= 0) {
@@ -2762,12 +2918,64 @@ async function handleApiRequest(req, res, pathname) {
         notes: targetJob.notes,
         payment_amount: targetJob.payment_amount,
         target_printer_id: targetJob.target_printer_id,
+        scheduled_at: targetJob.scheduled_at || null,
+        schedule_repeat: targetJob.schedule_repeat || 'none',
+        status: targetJob.status,
       });
       await persistLocalJobs();
     }
 
-    pushActivity('info', targetJob.job_number, `Updated specs: ${targetJob.copies} copy/copies · ${targetJob.color_mode.toUpperCase()} · ${targetJob.side_mode}`);
+    pushActivity('info', targetJob.job_number, `Updated specs: ${targetJob.copies} copy/copies · ${targetJob.color_mode.toUpperCase()} · ${targetJob.side_mode}${targetJob.scheduled_at ? ` · Scheduled ${new Date(targetJob.scheduled_at).toLocaleString('en-IN')}` : ''}`);
     await refreshJobsOnly();
+    sendJson(res, 200, { ok: true, job: targetJob });
+    return;
+  }
+
+  if (req.method === 'PATCH' && pathname.match(/^\/api\/jobs\/([^/]+)\/schedule$/)) {
+    const jobId = decodeURIComponent(pathname.match(/^\/api\/jobs\/([^/]+)\/schedule$/)[1]);
+    const body = await readJsonBody(req).catch(() => ({}));
+    const targetJob = state.jobs.find((j) => String(j.job_id) === String(jobId))
+      || state.localJobs.find((j) => String(j.job_id) === String(jobId));
+
+    if (!targetJob) {
+      sendJson(res, 404, { error: 'Record not found' });
+      return;
+    }
+
+    const rawScheduledAt = String(body.scheduled_at || '').trim();
+    const repeat = normalizeScheduleRepeat(body.schedule_repeat);
+    if (!rawScheduledAt) {
+      targetJob.scheduled_at = null;
+      targetJob.schedule_repeat = 'none';
+      if (targetJob.status === 'scheduled') targetJob.status = 'pending';
+      delete targetJob.schedule_error;
+      pushActivity('info', targetJob.job_number, 'Cleared print schedule — moved back to pending queue');
+    } else {
+      const parsed = new Date(rawScheduledAt);
+      if (Number.isNaN(parsed.getTime())) {
+        sendJson(res, 400, { error: 'Invalid schedule date/time' });
+        return;
+      }
+      targetJob.scheduled_at = parsed.toISOString();
+      targetJob.schedule_repeat = repeat;
+      targetJob.status = 'scheduled';
+      delete targetJob.schedule_error;
+      pushActivity(
+        'info',
+        targetJob.job_number,
+        `Scheduled print for ${parsed.toLocaleString('en-IN')}${repeat !== 'none' ? ` (${repeat})` : ''}`,
+      );
+    }
+
+    const localIdx = state.localJobs.findIndex((j) => String(j.job_id) === String(jobId));
+    if (localIdx >= 0) {
+      state.localJobs[localIdx].scheduled_at = targetJob.scheduled_at;
+      state.localJobs[localIdx].schedule_repeat = targetJob.schedule_repeat;
+      state.localJobs[localIdx].status = targetJob.status;
+      delete state.localJobs[localIdx].schedule_error;
+      await persistLocalJobs();
+    }
+
     sendJson(res, 200, { ok: true, job: targetJob });
     return;
   }
@@ -3316,6 +3524,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     await initLocalStore();
     await detectPrinters();
     startWatchFolderLoop();
+    startSchedulerLoop();
     const server = createPrintStationServer();
     server.listen(PORT, HOST, () => {
       console.log(`Smart Print Station running at http://${HOST}:${PORT}`);

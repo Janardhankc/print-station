@@ -190,6 +190,18 @@ function isPendingStatus(status) {
   return ['pending', 'placed', 'queued', 'waiting', 'uploaded', 'new'].includes(String(status || '').toLowerCase());
 }
 
+function isScheduledStatus(status) {
+  return String(status || '').toLowerCase() === 'scheduled';
+}
+
+function toDatetimeLocalValue(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function isPrintingStatus(status) {
   return ['printing', 'processing', 'claimed', 'spooling', 'accepted', 'confirmed', 'preparing', 'packed'].includes(
     String(status || '').toLowerCase(),
@@ -237,6 +249,7 @@ function statusText(status, recordType) {
   }
   switch (s) {
     case 'pending': return 'Pending Approval';
+    case 'scheduled': return 'Scheduled';
     case 'printing': return 'Printing Now';
     case 'ready': return 'Printed · Ready';
     case 'completed': return 'Completed';
@@ -525,6 +538,7 @@ function renderQueue(jobs) {
 
   const filtered = scopedJobs.filter((j) => {
     if (ui.filter === 'pending') return isPendingStatus(j.status);
+    if (ui.filter === 'scheduled') return isScheduledStatus(j.status);
     if (ui.filter === 'printing') return isPrintingStatus(j.status);
     if (ui.filter === 'done') return isDoneStatus(j.status);
     return true;
@@ -658,6 +672,19 @@ function renderQueue(jobs) {
     const rightCol = el('div', 'job-status-cluster');
     rightCol.appendChild(statusBadge);
     rightCol.appendChild(sourceBadge);
+    if (job.scheduled_at && isScheduledStatus(job.status)) {
+      const repeatLabel =
+        job.schedule_repeat && job.schedule_repeat !== 'none'
+          ? `🔁 ${job.schedule_repeat.charAt(0).toUpperCase() + job.schedule_repeat.slice(1)} · `
+          : '🕒 ';
+      const whenLabel = new Date(job.scheduled_at).toLocaleString('en-IN', {
+        day: 'numeric',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      rightCol.appendChild(el('span', 'job-schedule-badge', `${repeatLabel}${whenLabel}`));
+    }
     rightCol.appendChild(routeBadge);
     mainCluster.appendChild(info);
     top.appendChild(mainCluster);
@@ -671,6 +698,15 @@ function renderQueue(jobs) {
     editBtn.title = 'Edit print options (copies, color, paper size, printer)';
     editBtn.addEventListener('click', () => openEditModal(job));
     actions.appendChild(editBtn);
+
+    const scheduleBtn = el('button', 'btn-outline-sm', isScheduledStatus(job.status) ? '🕒 Reschedule' : '🕒 Schedule');
+    scheduleBtn.type = 'button';
+    scheduleBtn.title = 'Set or change scheduled print time';
+    scheduleBtn.addEventListener('click', () => {
+      openEditModal(job);
+      setTimeout(() => document.getElementById('editScheduleAt')?.focus(), 50);
+    });
+    actions.appendChild(scheduleBtn);
 
     if (isOrder || isPendingStatus(job.status)) {
       const printBtn = el('button', 'btn-primary-sm', 'Approve & Print');
@@ -1350,6 +1386,10 @@ function openUploadModal(initialFile = null, initialSource = 'manual') {
 
   const notesInput = document.getElementById('uploadNotes');
   if (notesInput) notesInput.value = '';
+  const schedAt = document.getElementById('uploadScheduleAt');
+  if (schedAt) schedAt.value = '';
+  const schedRep = document.getElementById('uploadScheduleRepeat');
+  if (schedRep) schedRep.value = 'none';
 
   const titleEl = document.getElementById('uploadModalTitle');
   const subEl = document.getElementById('uploadModalSub');
@@ -1421,6 +1461,8 @@ async function submitUpload(printNow = false) {
       notes: document.getElementById('uploadNotes')?.value.trim() || '',
       source: document.getElementById('uploadSource')?.value || 'walkin',
       target_printer_id: document.getElementById('uploadPrinter')?.value === 'auto' ? '' : document.getElementById('uploadPrinter')?.value,
+      scheduled_at: document.getElementById('uploadScheduleAt')?.value || '',
+      schedule_repeat: document.getElementById('uploadScheduleRepeat')?.value || 'none',
       printNow: !!printNow,
     };
 
@@ -1474,6 +1516,10 @@ function openEditModal(job) {
 
   const notesInput = document.getElementById('editNotes');
   if (notesInput) notesInput.value = job.notes || '';
+  const editSchedAt = document.getElementById('editScheduleAt');
+  if (editSchedAt) editSchedAt.value = toDatetimeLocalValue(job.scheduled_at);
+  const editSchedRep = document.getElementById('editScheduleRepeat');
+  if (editSchedRep) editSchedRep.value = job.schedule_repeat || 'none';
 
   populatePrinterOptions(document.getElementById('editPrinter'), job.target_printer_id || 'auto');
 
@@ -1507,6 +1553,8 @@ async function submitEdit(printNow = false) {
       side_mode: document.getElementById('editSideMode')?.value || 'single',
       page_size: document.getElementById('editPageSize')?.value || 'A4',
       target_printer_id: document.getElementById('editPrinter')?.value === 'auto' ? '' : document.getElementById('editPrinter')?.value,
+      scheduled_at: document.getElementById('editScheduleAt')?.value || '',
+      schedule_repeat: document.getElementById('editScheduleRepeat')?.value || 'none',
       notes: document.getElementById('editNotes')?.value.trim() || '',
     };
 
